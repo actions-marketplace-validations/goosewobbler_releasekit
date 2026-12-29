@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { assertNotOption, sanitizePackageName } from '../../src/utils.js';
+import { assertNotOption, matchesPackageName, sanitizePackageName } from '../../src/utils.js';
 
 describe('utils', () => {
   describe('sanitizePackageName', () => {
@@ -23,6 +23,15 @@ describe('utils', () => {
     });
   });
 
+  describe('matchesPackageName', () => {
+    it('should match a package by its name or its tag spelling', () => {
+      expect(matchesPackageName('@scope/pkg', '@scope/pkg')).toBe(true);
+      expect(matchesPackageName('scope-pkg', '@scope/pkg')).toBe(true);
+      expect(matchesPackageName('pkg', '@scope/pkg')).toBe(false);
+      expect(matchesPackageName('scope-pkg', 'scope-pkg-2')).toBe(false);
+    });
+  });
+
   describe('assertNotOption', () => {
     it('should throw for a value starting with a dash', () => {
       expect(() => assertNotOption('-rf', 'tag')).toThrow(/looks like an option/);
@@ -37,7 +46,6 @@ describe('utils', () => {
       expect(() => assertNotOption('v1.0.0', 'tag')).not.toThrow();
       expect(() => assertNotOption('@scope/pkg@v1.0.0', 'tag')).not.toThrow();
       expect(() => assertNotOption('', 'tag')).not.toThrow();
-      // An interior dash is fine — only a leading dash is parsed as a flag.
       expect(() => assertNotOption('release-v1.0.0', 'tag')).not.toThrow();
     });
   });

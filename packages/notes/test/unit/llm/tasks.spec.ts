@@ -10,10 +10,6 @@ import {
   renderScopeInstruction,
 } from '../../../src/llm/tasks/shared.js';
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 const entries: ChangelogEntry[] = [
   { type: 'added', description: 'Add streaming support' },
   { type: 'fixed', description: 'Fix null pointer in parser' },
@@ -22,14 +18,9 @@ const entries: ChangelogEntry[] = [
 
 const ctx = { packageName: 'my-lib', version: '2.0.0', previousVersion: '1.0.0' };
 
-/** Wraps a structured payload as a CompleteResult (structured-output path). */
 function structured(value: unknown): CompleteResult {
   return { content: JSON.stringify(value), structured: value };
 }
-
-// ---------------------------------------------------------------------------
-// createCategorizeValidator
-// ---------------------------------------------------------------------------
 
 describe('createCategorizeValidator()', () => {
   it('should validate a well-formed response and group entries by category', () => {
@@ -37,15 +28,17 @@ describe('createCategorizeValidator()', () => {
     const result = validate(
       structured({
         entries: [
-          { category: 'New Features', scope: null },
-          { category: 'Bug Fixes', scope: null },
-          { category: 'Bug Fixes', scope: null },
+          { index: 0, category: 'New Features', scope: null },
+          { index: 1, category: 'Bug Fixes', scope: null },
+          { index: 2, category: 'Bug Fixes', scope: null },
         ],
       }),
     );
 
     expect(result.valid).toBe(true);
-    if (!result.valid) return;
+    if (!result.valid) {
+      return;
+    }
     expect(result.value).toHaveLength(2);
     expect(result.value.find((c) => c.category === 'New Features')?.entries).toHaveLength(1);
     expect(result.value.find((c) => c.category === 'Bug Fixes')?.entries).toHaveLength(2);
@@ -56,17 +49,31 @@ describe('createCategorizeValidator()', () => {
     const result = validate({ content: 'not json', structured: undefined });
 
     expect(result.valid).toBe(false);
-    if (result.valid) return;
+    if (result.valid) {
+      return;
+    }
     expect(result.error).toContain('Invalid JSON');
   });
 
-  it('should reject a response whose entry count does not match the input', () => {
+  it('should reject a response with missing, duplicate or unknown indexes', () => {
     const validate = createCategorizeValidator(entries, ctx);
-    const result = validate(structured({ entries: [{ category: 'New', scope: null }] }));
+    const result = validate(
+      structured({
+        entries: [
+          { index: 0, category: 'New', scope: null },
+          { index: 0, category: 'New', scope: null },
+          { index: 3, category: 'New', scope: null },
+        ],
+      }),
+    );
 
     expect(result.valid).toBe(false);
-    if (result.valid) return;
-    expect(result.error).toBe('Expected 3 entries, got 1');
+    if (result.valid) {
+      return;
+    }
+    expect(result.error).toBe(
+      'Expected one entry for each input index 0-2: unknown index 3; duplicate index 0; missing index 1, 2',
+    );
   });
 
   it('should reject categories outside the configured list', () => {
@@ -80,15 +87,17 @@ describe('createCategorizeValidator()', () => {
     const result = validate(
       structured({
         entries: [
-          { category: 'New Features', scope: null },
-          { category: 'Mystery', scope: null },
-          { category: 'Bug Fixes', scope: null },
+          { index: 0, category: 'New Features', scope: null },
+          { index: 1, category: 'Mystery', scope: null },
+          { index: 2, category: 'Bug Fixes', scope: null },
         ],
       }),
     );
 
     expect(result.valid).toBe(false);
-    if (result.valid) return;
+    if (result.valid) {
+      return;
+    }
     expect(result.error).toBe('Unknown categories: Mystery. Valid categories: New Features, Bug Fixes');
   });
 
@@ -106,27 +115,25 @@ describe('createCategorizeValidator()', () => {
     const result = validate(
       structured({
         entries: [
-          { category: 'Developer', scope: 'Dependencies' },
-          { category: 'Developer', scope: null },
+          { index: 0, category: 'Developer', scope: 'Dependencies' },
+          { index: 1, category: 'Developer', scope: null },
         ],
       }),
     );
 
     expect(result.valid).toBe(true);
-    if (!result.valid) return;
+    if (!result.valid) {
+      return;
+    }
     const dev = result.value.find((c) => c.category === 'Developer');
     expect(dev?.entries[0]?.scope).toBe('Dependencies');
     expect(dev?.entries[1]?.scope).toBeUndefined();
   });
 });
 
-// ---------------------------------------------------------------------------
-// createEnhanceAndCategorizeValidator
-// ---------------------------------------------------------------------------
-
 describe('createEnhanceAndCategorizeValidator()', () => {
-  function fullEntry(description: string, category: string, scope: string | null = null) {
-    return { description, category, scope, breaking: null, leadIn: null };
+  function fullEntry(index: number, description: string, category: string, scope: string | null = null) {
+    return { index, description, category, scope, leadIn: null };
   }
 
   it('should validate a well-formed response into enhanced entries and categories', () => {
@@ -134,21 +141,17 @@ describe('createEnhanceAndCategorizeValidator()', () => {
     const result = validate(
       structured({
         entries: [
-          fullEntry('Added real-time streaming to the API', 'New'),
-          fullEntry('Fixed null pointer in parser', 'Fixed'),
-          {
-            description: 'Refactored config loading',
-            category: 'Developer',
-            scope: 'Code Quality',
-            breaking: null,
-            leadIn: null,
-          },
+          fullEntry(0, 'Added real-time streaming to the API', 'New'),
+          fullEntry(1, 'Fixed null pointer in parser', 'Fixed'),
+          fullEntry(2, 'Refactored config loading', 'Developer', 'Code Quality'),
         ],
       }),
     );
 
     expect(result.valid).toBe(true);
-    if (!result.valid) return;
+    if (!result.valid) {
+      return;
+    }
     expect(result.value.enhancedEntries).toHaveLength(3);
     expect(result.value.enhancedEntries[0]?.description).toBe('Added real-time streaming to the API');
     expect(result.value.enhancedEntries[2]?.scope).toBe('Code Quality');
@@ -160,37 +163,41 @@ describe('createEnhanceAndCategorizeValidator()', () => {
     const result = validate({ content: 'not json', structured: undefined });
 
     expect(result.valid).toBe(false);
-    if (result.valid) return;
+    if (result.valid) {
+      return;
+    }
     expect(result.error).toContain('Invalid JSON');
   });
 
   it('should reject a response with fewer entries than the input', () => {
     const validate = createEnhanceAndCategorizeValidator(entries, ctx);
-    const result = validate(structured({ entries: [fullEntry('Only first', 'New')] }));
+    const result = validate(structured({ entries: [fullEntry(0, 'Only first', 'New')] }));
 
     expect(result.valid).toBe(false);
-    if (result.valid) return;
-    expect(result.error).toBe('Expected 3 entries, got 1 (entries missing — cannot proceed)');
+    if (result.valid) {
+      return;
+    }
+    expect(result.error).toBe('Expected one entry for each input index 0-2: missing index 1, 2');
   });
 
-  it('should truncate and still validate when the response has more entries than the input', () => {
+  it('should reject a response with an extra entry instead of truncating it', () => {
     const validate = createEnhanceAndCategorizeValidator(entries, ctx);
     const result = validate(
       structured({
         entries: [
-          fullEntry('Enhanced A', 'New'),
-          fullEntry('Enhanced B', 'Fixed'),
-          fullEntry('Enhanced C', 'Changed'),
-          fullEntry('Spurious extra', 'New'),
-          fullEntry('Another extra', 'Fixed'),
+          fullEntry(0, 'Enhanced A', 'New'),
+          fullEntry(1, 'Enhanced B', 'Fixed'),
+          fullEntry(2, 'Enhanced C', 'Changed'),
+          fullEntry(3, 'Spurious extra', 'New'),
         ],
       }),
     );
 
-    expect(result.valid).toBe(true);
-    if (!result.valid) return;
-    expect(result.value.enhancedEntries).toHaveLength(3);
-    expect(result.value.enhancedEntries[2]?.description).toBe('Enhanced C');
+    expect(result.valid).toBe(false);
+    if (result.valid) {
+      return;
+    }
+    expect(result.error).toBe('Expected one entry for each input index 0-2: unknown index 3');
   });
 
   it('should reject categories outside the configured list', () => {
@@ -204,19 +211,31 @@ describe('createEnhanceAndCategorizeValidator()', () => {
     });
     const result = validate(
       structured({
-        entries: [fullEntry('a', 'New'), fullEntry('b', 'Mystery'), fullEntry('c', 'Changed')],
+        entries: [fullEntry(0, 'a', 'New'), fullEntry(1, 'b', 'Mystery'), fullEntry(2, 'c', 'Changed')],
       }),
     );
 
     expect(result.valid).toBe(false);
-    if (result.valid) return;
+    if (result.valid) {
+      return;
+    }
     expect(result.error).toBe('Unknown categories: Mystery. Valid categories: New, Fixed, Changed');
   });
-});
 
-// ---------------------------------------------------------------------------
-// buildCategorySection
-// ---------------------------------------------------------------------------
+  it('should strip refs the renderer will append from an enhanced description', () => {
+    const validate = createEnhanceAndCategorizeValidator(
+      [{ type: 'changed', description: 'Rename preset', prNumber: '608' }],
+      ctx,
+    );
+    const result = validate(structured({ entries: [fullEntry(0, 'Renamed the preset (#608)', 'Changed')] }));
+
+    expect(result.valid).toBe(true);
+    if (!result.valid) {
+      return;
+    }
+    expect(result.value.enhancedEntries[0]?.description).toBe('Renamed the preset');
+  });
+});
 
 describe('buildCategorySection()', () => {
   it('should return the fallback when no categories are configured', () => {
@@ -238,10 +257,6 @@ describe('buildCategorySection()', () => {
     );
   });
 });
-
-// ---------------------------------------------------------------------------
-// renderScopeInstruction
-// ---------------------------------------------------------------------------
 
 describe('renderScopeInstruction()', () => {
   it('should return an empty string when there are no pairs', () => {

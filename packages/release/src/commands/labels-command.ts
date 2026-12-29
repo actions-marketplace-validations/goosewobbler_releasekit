@@ -4,6 +4,7 @@ import { createGitCli } from '@releasekit/git';
 import { Command } from 'commander';
 import { forgeFor } from '../github.js';
 import { checkLabels, deriveLabelDefinitions, syncLabels } from '../label-definitions.js';
+import { enterProjectDir } from './project-dir.js';
 
 interface LabelsCommandContext {
   owner: string;
@@ -11,12 +12,6 @@ interface LabelsCommandContext {
   token: string;
 }
 
-/**
- * Resolve the repo + token context for label operations. Unlike the preview context this does
- * not need a PR number, so it can run from a plain checkout or CI. Repo comes from `--repo`,
- * then `GITHUB_REPOSITORY`, then the `origin` git remote. Token comes from `GITHUB_TOKEN` then
- * `GH_TOKEN`.
- */
 export async function resolveLabelsContext(opts: {
   repo?: string;
   projectDir?: string;
@@ -43,16 +38,17 @@ export async function resolveLabelsContext(opts: {
 
 async function detectRepoFromGit(projectDir?: string): Promise<string | undefined> {
   try {
-    // remoteUrl returns null (not throws) when the origin remote is absent.
     const url = await createGitCli().remoteUrl('origin', projectDir ?? process.cwd());
-    if (!url) return undefined;
+    if (!url) {
+      return undefined;
+    }
     // Handle both SSH (git@github.com:owner/repo.git) and HTTPS (https://github.com/owner/repo.git).
     const match = url.match(/github\.com[:/]([^/]+)\/(.+?)(?:\.git)?$/);
     if (match?.[1] && match[2]) {
       return `${match[1]}/${match[2]}`;
     }
   } catch {
-    // git missing / unexpected failure — fall through to undefined.
+    // git missing or unexpected failure: fall through.
   }
   return undefined;
 }
@@ -64,7 +60,8 @@ export function createLabelsCommand(): Command {
     .command('sync')
     .description('Ensure every config-implied label exists in the repo (idempotent)')
     .option('-c, --config <path>', 'Path to config file')
-    .option('--project-dir <path>', 'Project directory', process.cwd())
+    .option('--project-dir <path>', 'Project directory to run commands in', process.cwd())
+    .hook('preAction', enterProjectDir)
     .option('--repo <owner/repo>', 'Repository (auto-detected from GITHUB_REPOSITORY or the origin remote)')
     .option('--check', 'Report missing/misnamed labels and exit non-zero without making changes', false)
     .action(async (opts) => {
@@ -91,11 +88,6 @@ export interface LabelsSyncOptions {
   check?: boolean;
 }
 
-/**
- * Core of `releasekit labels sync`. In `--check` mode it performs no mutations and exits
- * non-zero (via the thrown error path / explicit exit) when labels are missing. Otherwise it
- * idempotently creates the missing labels.
- */
 export async function runLabelsSync(options: LabelsSyncOptions): Promise<void> {
   const ciConfig = loadCIConfig({ cwd: options.projectDir, configPath: options.config });
   const definitions = deriveLabelDefinitions(ciConfig);

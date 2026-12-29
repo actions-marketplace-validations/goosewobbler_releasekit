@@ -1,8 +1,4 @@
 #!/usr/bin/env tsx
-/**
- * Generates docs/configuration.md from releasekit.schema.json.
- * Usage: pnpm docs:config
- */
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -34,25 +30,33 @@ interface Schema {
 
 const schema = JSON.parse(readFileSync(SCHEMA_PATH, 'utf8')) as Schema;
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 function ensurePeriod(str: string | undefined): string {
-  if (!str) return '';
+  if (!str) {
+    return '';
+  }
   const s = str.trim();
   return s.endsWith('.') ? s : `${s}.`;
 }
 
 function fmtDefault(val: unknown): string {
-  if (val === undefined || val === null) return '—';
-  if (typeof val === 'boolean') return `\`${val}\``;
-  if (typeof val === 'string') return `\`"${val}"\``;
+  if (val === undefined || val === null) {
+    return '—';
+  }
+  if (typeof val === 'boolean') {
+    return `\`${val}\``;
+  }
+  if (typeof val === 'string') {
+    return `\`"${val}"\``;
+  }
   if (Array.isArray(val)) {
-    if (val.length === 0) return '`[]`';
+    if (val.length === 0) {
+      return '`[]`';
+    }
     return `\`${JSON.stringify(val)}\``;
   }
-  if (typeof val === 'number') return `\`${val}\``;
+  if (typeof val === 'number') {
+    return `\`${val}\``;
+  }
   return `\`${JSON.stringify(val)}\``;
 }
 
@@ -63,9 +67,15 @@ function fmtType(prop: SchemaProperty): string {
   if (prop.oneOf) {
     return prop.oneOf
       .map((s) => {
-        if (s.type === 'boolean' && s.enum) return (s.enum as unknown[]).map((v) => `\`${v}\``).join(' | ');
-        if (s.type === 'boolean') return 'boolean';
-        if (s.type === 'string' && s.enum) return s.enum.map((v) => `\`"${v}"\``).join(' | ');
+        if (s.type === 'boolean' && s.enum) {
+          return (s.enum as unknown[]).map((v) => `\`${v}\``).join(' | ');
+        }
+        if (s.type === 'boolean') {
+          return 'boolean';
+        }
+        if (s.type === 'string' && s.enum) {
+          return s.enum.map((v) => `\`"${v}"\``).join(' | ');
+        }
         return s.type ?? 'any';
       })
       .join(' | ');
@@ -74,9 +84,15 @@ function fmtType(prop: SchemaProperty): string {
     const itemType = prop.items?.type ?? 'any';
     return `\`${itemType}[]\``;
   }
-  if (prop.type === 'object') return 'object';
-  if (prop.type === 'integer') return 'integer';
-  if (prop.type === 'number') return 'number';
+  if (prop.type === 'object') {
+    return 'object';
+  }
+  if (prop.type === 'integer') {
+    return 'integer';
+  }
+  if (prop.type === 'number') {
+    return 'number';
+  }
   return prop.type ?? '—';
 }
 
@@ -85,7 +101,9 @@ function escapePipes(str: string): string {
 }
 
 function propsTable(properties: Record<string, SchemaProperty>): string {
-  if (!properties || Object.keys(properties).length === 0) return '';
+  if (!properties || Object.keys(properties).length === 0) {
+    return '';
+  }
   const rows = Object.entries(properties).map(([key, prop]) => {
     const type = escapePipes(fmtType(prop));
     const def = fmtDefault(prop.default);
@@ -94,10 +112,6 @@ function propsTable(properties: Record<string, SchemaProperty>): string {
   });
   return ['| Key | Type | Default | Description |', '|-----|------|---------|-------------|', ...rows].join('\n');
 }
-
-// ---------------------------------------------------------------------------
-// Section renderers
-// ---------------------------------------------------------------------------
 
 const lines: string[] = [];
 
@@ -109,9 +123,33 @@ function emitBlank(): void {
   lines.push('');
 }
 
-// ---------------------------------------------------------------------------
-// git
-// ---------------------------------------------------------------------------
+function objectSchema(prop: SchemaProperty): SchemaProperty | undefined {
+  if (prop.type === 'object' && prop.properties) {
+    return prop;
+  }
+  return prop.oneOf?.find((s) => s.type === 'object' && s.properties);
+}
+
+/** Scalar keys go in one table; each object-valued key gets its own section rather than an opaque `object` row. */
+function renderProps(path: string, properties: Record<string, SchemaProperty>, level: number): void {
+  const scalars = Object.fromEntries(Object.entries(properties).filter(([, p]) => !objectSchema(p)));
+  if (Object.keys(scalars).length > 0) {
+    emit(propsTable(scalars));
+    emitBlank();
+  }
+  for (const [key, prop] of Object.entries(properties)) {
+    const obj = objectSchema(prop);
+    if (!obj) {
+      continue;
+    }
+    emit(`${'#'.repeat(level)} \`${path}.${key}\``, '');
+    if (prop.description) {
+      emit(ensurePeriod(prop.description), '');
+    }
+    renderProps(`${path}.${key}`, obj.properties ?? {}, Math.min(level + 1, 6));
+  }
+}
+
 function renderGit(prop: SchemaProperty): void {
   emit('## `git`', '');
   emit(ensurePeriod(prop.description), '');
@@ -119,9 +157,6 @@ function renderGit(prop: SchemaProperty): void {
   emitBlank();
 }
 
-// ---------------------------------------------------------------------------
-// monorepo
-// ---------------------------------------------------------------------------
 function renderMonorepo(prop: SchemaProperty): void {
   emit('## `monorepo`', '');
   emit(ensurePeriod(prop.description), '');
@@ -129,16 +164,12 @@ function renderMonorepo(prop: SchemaProperty): void {
   emitBlank();
 }
 
-// ---------------------------------------------------------------------------
-// version
-// ---------------------------------------------------------------------------
 function renderVersion(prop: SchemaProperty): void {
   emit('## `version`', '');
   emit(ensurePeriod(prop.description), '');
 
-  const topProps = Object.fromEntries(
-    Object.entries(prop.properties ?? {}).filter(([k]) => k !== 'cargo' && k !== 'groups'),
-  );
+  const sectioned = ['groups', 'npm', 'cargo', 'pub'];
+  const topProps = Object.fromEntries(Object.entries(prop.properties ?? {}).filter(([k]) => !sectioned.includes(k)));
   emit(propsTable(topProps));
   emitBlank();
 
@@ -153,7 +184,7 @@ function renderVersion(prop: SchemaProperty): void {
     '',
   );
   emit(
-    'Inferred path only. Explicit overrides (`--bump major`, `bump:major` on the standing PR, `release:immediate` + `bump:major` on a feeder PR) always graduate to `1.0.0` — cutting 1.0 stays a deliberate act.',
+    'Inferred path only. Explicit overrides (`--bump major`, `bump:major` on the standing PR, `release:immediate` + `bump:major` on a feeder PR) always bump to `1.0.0`, so cutting 1.0 stays a deliberate act.',
     '',
   );
 
@@ -177,20 +208,20 @@ function renderVersion(prop: SchemaProperty): void {
     emit(
       '- **`fixed`** — any releasable change in *any* member releases **all** members at the shared',
       '  group version, computed as `bump(max(member baselines))`. This is the changesets `fixed`',
-      '  semantics. The global `version.sync: true` flag is exactly this, applied to one implicit',
-      '  group of every package — there is one mechanism, not two.',
+      '  semantics. The global `version.sync: true` flag is this, applied to one group of every',
+      '  package, except that commits anywhere in the repo count and the root manifests are bumped too.',
       '- **`linked`** — only members with a releasable change release, but every releasing member',
       '  shares the same computed version. Unchanged members are left untouched (no empty re-release).',
       '- **`independent`** — only members with a releasable change release, each on its **own**',
       '  commit-driven version line (no shared group version). The set is still atomic: targeting any',
-      '  member pulls in the whole group, and dropping a changed member (via `config.skip`) warns. Use',
+      '  member pulls in the whole group, and dropping a changed member (via `version.skip`) warns. Use',
       '  this for packages coupled by a contract but versioned separately (e.g. a wire protocol across',
       '  an npm package and a Rust crate on different version lines).',
       '',
     );
     emit(
-      '**Group baseline** is the highest member version found in tags / manifests; the group bumps',
-      'from there.',
+      "**Group baseline** is the highest member version in the version record, or in the members'",
+      'manifests when none has an entry; the group bumps from there.',
       '',
     );
     emit(
@@ -213,29 +244,24 @@ function renderVersion(prop: SchemaProperty): void {
     );
   }
 
-  const npm = prop.properties?.npm;
-  if (npm) {
-    emit('### `version.npm`', '');
-    emit(ensurePeriod(npm.description), '');
-    emit(propsTable(npm.properties ?? {}));
-    emitBlank();
-  }
-
-  const cargo = prop.properties?.cargo;
-  if (cargo) {
-    emit('### `version.cargo`', '');
-    emit(ensurePeriod(cargo.description), '');
-    emit(propsTable(cargo.properties ?? {}));
-    emitBlank();
+  for (const key of ['npm', 'cargo', 'pub']) {
+    const ecosystem = prop.properties?.[key];
+    if (ecosystem) {
+      emit(`### \`version.${key}\``, '');
+      emit(ensurePeriod(ecosystem.description), '');
+      emit(propsTable(ecosystem.properties ?? {}));
+      emitBlank();
+    }
   }
 }
 
-// ---------------------------------------------------------------------------
-// publish
-// ---------------------------------------------------------------------------
 function renderPublish(prop: SchemaProperty): void {
   emit('## `publish`', '');
   emit(ensurePeriod(prop.description), '');
+  const { maxRateLimitWait } = prop.properties ?? {};
+  if (maxRateLimitWait) {
+    emit(propsTable({ maxRateLimitWait }));
+  }
   emitBlank();
 
   const git = prop.properties?.git;
@@ -284,116 +310,43 @@ function renderPublish(prop: SchemaProperty): void {
     emit(ensurePeriod(verify.description), '');
     emitBlank();
 
-    const verifyNpm = verify.properties?.npm;
-    if (verifyNpm) {
-      emit('#### `publish.verify.npm`', '');
-      emit(propsTable(verifyNpm.properties ?? {}));
-      emitBlank();
-    }
-
-    const verifyCargo = verify.properties?.cargo;
-    if (verifyCargo) {
-      emit('#### `publish.verify.cargo`', '');
-      emit(propsTable(verifyCargo.properties ?? {}));
-      emitBlank();
-    }
-
-    const verifyPub = verify.properties?.pub;
-    if (verifyPub) {
-      emit('#### `publish.verify.pub`', '');
-      emit(propsTable(verifyPub.properties ?? {}));
-      emitBlank();
+    for (const key of ['npm', 'cargo', 'pub']) {
+      const registry = verify.properties?.[key];
+      if (registry) {
+        emit(`#### \`publish.verify.${key}\``, '');
+        emit(ensurePeriod(registry.description), '');
+        emit(propsTable(registry.properties ?? {}));
+        emitBlank();
+      }
     }
   }
 }
 
-// ---------------------------------------------------------------------------
-// notes
-// ---------------------------------------------------------------------------
 function renderOneOfBooleanObject(key: string, schemaProp: SchemaProperty): void {
   const objSchema = schemaProp.oneOf?.find((s) => s.type === 'object');
-  if (!objSchema) return;
-
-  emit('Set to `false` to disable.', '');
-
-  const topProps = Object.fromEntries(
-    Object.entries(objSchema.properties ?? {}).filter(([k]) => k !== 'templates' && k !== 'llm'),
-  );
-  if (Object.keys(topProps).length > 0) {
-    emit(propsTable(topProps));
-    emitBlank();
+  if (!objSchema) {
+    return;
   }
 
-  const tpl = objSchema.properties?.templates;
-  if (tpl) {
-    emit(`**\`${key}.templates\`** — ${ensurePeriod(tpl.description)}`, '');
-    emit(propsTable(tpl.properties ?? {}));
-    emitBlank();
+  if (schemaProp.description) {
+    emit(ensurePeriod(schemaProp.description), '');
   }
+
+  const props = Object.fromEntries(Object.entries(objSchema.properties ?? {}).filter(([k]) => k !== 'llm'));
+  renderProps(key, props, 4);
 }
 
 function renderLlm(llm: SchemaProperty): void {
   emit('### `notes.releaseNotes.llm`', '');
   emit(ensurePeriod(llm.description), '');
-  emitBlank();
 
-  const skip = new Set(['options', 'tasks', 'categories', 'scopes', 'retry', 'prompts']);
-  const topProps = Object.fromEntries(Object.entries(llm.properties ?? {}).filter(([k]) => !skip.has(k)));
-  emit(propsTable(topProps));
-  emitBlank();
+  const { categories, ...props } = llm.properties ?? {};
+  renderProps('notes.releaseNotes.llm', props, 4);
 
-  const options = llm.properties?.options;
-  if (options) {
-    emit('#### `notes.releaseNotes.llm.options`', '');
-    emit(propsTable(options.properties ?? {}));
-    emitBlank();
-  }
-
-  const tasks = llm.properties?.tasks;
-  if (tasks) {
-    emit('#### `notes.releaseNotes.llm.tasks`', '');
-    emit('Enable or disable individual LLM processing tasks.', '');
-    emit(propsTable(tasks.properties ?? {}));
-    emitBlank();
-  }
-
-  const categories = llm.properties?.categories;
   if (categories?.items?.properties) {
     emit('#### `notes.releaseNotes.llm.categories`', '');
-    emit('Array of category objects used for commit categorization. Each item has:', '');
+    emit(`${ensurePeriod(categories.description)} Each item has:`, '');
     emit(propsTable(categories.items.properties));
-    emitBlank();
-  }
-
-  const scopes = llm.properties?.scopes;
-  if (scopes) {
-    emit('#### `notes.releaseNotes.llm.scopes`', '');
-    emit('Scope validation configuration.', '');
-    const scopesTopProps = Object.fromEntries(Object.entries(scopes.properties ?? {}).filter(([k]) => k !== 'rules'));
-    emit(propsTable(scopesTopProps));
-    emitBlank();
-
-    const rules = scopes.properties?.rules;
-    if (rules) {
-      emit('**`notes.releaseNotes.llm.scopes.rules`**', '');
-      emit(propsTable(rules.properties ?? {}));
-      emitBlank();
-    }
-  }
-
-  const retry = llm.properties?.retry;
-  if (retry) {
-    emit('#### `notes.releaseNotes.llm.retry`', '');
-    emit('Retry behaviour for failed LLM requests.', '');
-    emit(propsTable(retry.properties ?? {}));
-    emitBlank();
-  }
-
-  const prompts = llm.properties?.prompts;
-  if (prompts) {
-    emit('#### `notes.releaseNotes.llm.prompts`', '');
-    emit('Override built-in prompt instructions per task.', '');
-    emit(propsTable(prompts.properties ?? {}));
     emitBlank();
   }
 }
@@ -429,9 +382,6 @@ function renderNotes(prop: SchemaProperty): void {
   }
 }
 
-// ---------------------------------------------------------------------------
-// ci
-// ---------------------------------------------------------------------------
 function renderCi(prop: SchemaProperty): void {
   emit('## `ci`', '');
   emit(ensurePeriod(prop.description), '');
@@ -446,9 +396,7 @@ function renderCi(prop: SchemaProperty): void {
   const prPreview = prop.properties?.prPreview;
   if (prPreview?.oneOf) {
     emit('### `ci.prPreview`', '');
-    emit(ensurePeriod(prPreview.description), '');
     renderOneOfBooleanObject('ci.prPreview', prPreview);
-    emitBlank();
   }
 
   const labels = prop.properties?.labels;
@@ -463,14 +411,10 @@ function renderCi(prop: SchemaProperty): void {
   if (standingPr) {
     emit('### `ci.standingPr`', '');
     emit(ensurePeriod(standingPr.description), '');
-    emit(propsTable(standingPr.properties ?? {}));
-    emitBlank();
+    renderProps('ci.standingPr', standingPr.properties ?? {}, 4);
   }
 }
 
-// ---------------------------------------------------------------------------
-// release
-// ---------------------------------------------------------------------------
 function renderRelease(prop: SchemaProperty): void {
   emit('## `release`', '');
   emit(ensurePeriod(prop.description), '');
@@ -496,10 +440,6 @@ function renderRelease(prop: SchemaProperty): void {
     emitBlank();
   }
 }
-
-// ---------------------------------------------------------------------------
-// Compose document
-// ---------------------------------------------------------------------------
 
 emit(
   '<!-- AUTO-GENERATED FROM releasekit.schema.json — DO NOT EDIT DIRECTLY -->',
@@ -527,6 +467,8 @@ emit(
   '}',
   '```',
   '',
+  "String values can contain `{env:NAME}`, replaced by an environment variable, and `{file:path}`, replaced by the contents of a file in the config file's directory. Keep secrets in `{env:NAME}`.",
+  '',
   '---',
   '',
 );
@@ -551,10 +493,6 @@ emit('---', '');
 emit(
   'For the canonical machine-readable schema, see [releasekit.schema.json](https://goosewobbler.github.io/releasekit/schema.json).',
 );
-
-// ---------------------------------------------------------------------------
-// Write output
-// ---------------------------------------------------------------------------
 
 const output = `${lines.join('\n')}\n`;
 

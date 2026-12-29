@@ -1,9 +1,12 @@
 import { log } from './logger.js';
 
 /**
- * Base error class that all releasekit errors should extend.
- * Provides consistent error handling with codes and suggestions.
+ * `@releasekit/release` bundles version, notes and publish, each inlining its own copy of core, so one process can
+ * hold several `ReleaseKitError` classes and `instanceof` misses an error from another copy. `Symbol.for` is shared
+ * across copies.
  */
+const RELEASEKIT_ERROR_BRAND = Symbol.for('@releasekit/core:ReleaseKitError');
+
 export abstract class ReleaseKitError extends Error {
   abstract readonly code: string;
   abstract readonly suggestions: string[];
@@ -11,6 +14,8 @@ export abstract class ReleaseKitError extends Error {
   constructor(message: string) {
     super(message);
     this.name = this.constructor.name;
+    // Non-enumerable, so the brand never shows up in a spread, JSON output, or a test's toEqual.
+    Object.defineProperty(this, RELEASEKIT_ERROR_BRAND, { value: true });
   }
 
   logError(): void {
@@ -24,12 +29,19 @@ export abstract class ReleaseKitError extends Error {
     }
   }
 
+  /** True for an error from any copy of core (see {@link RELEASEKIT_ERROR_BRAND}), not just this one. */
   static isReleaseKitError(error: unknown): error is ReleaseKitError {
-    return error instanceof ReleaseKitError;
+    if (error instanceof ReleaseKitError) {
+      return true;
+    }
+    return (
+      typeof error === 'object' &&
+      error !== null &&
+      (error as { [RELEASEKIT_ERROR_BRAND]?: unknown })[RELEASEKIT_ERROR_BRAND] === true
+    );
   }
 }
 
-/** A CLI input-validation failure — a bad flag combination or a malformed argument. */
 export class InputError extends ReleaseKitError {
   readonly code = 'INPUT_ERROR';
   readonly suggestions: string[] = [];

@@ -1,20 +1,28 @@
-import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { buildDependencyGraph, debug, type GraphPackage } from '@releasekit/core';
+import { isCratePublishable, isCrateVersioned } from '@releasekit/config';
+import {
+  buildDependencyGraph,
+  debug,
+  findCargoPathDependencies,
+  type GraphPackage,
+  type VersionPackageUpdate,
+} from '@releasekit/core';
 import { createGitCli } from '@releasekit/git';
 import { createPublishError, PublishErrorCode } from '../errors/index.js';
 import type { PipelineContext } from '../types.js';
 import { hasCargoAuth } from '../utils/auth.js';
-import { CRATES_IO_API_TIMEOUT_MS, CRATES_IO_USER_AGENT, extractPathDeps, parseCargoToml } from '../utils/cargo.js';
+import { CRATES_IO_API_TIMEOUT_MS, CRATES_IO_USER_AGENT, parseCargoToml } from '../utils/cargo.js';
 import { execCommand } from '../utils/exec.js';
+import { findBumpedManifest } from '../utils/manifests.js';
 import type { Registry, RegistryTarget } from './types.js';
 
 const ALREADY_PUBLISHED_PATTERN = /already exists on crates\.io index|already uploaded/i;
 
-interface CargoTarget extends RegistryTarget {
+export interface CargoTarget extends RegistryTarget {
   dir: string;
   manifestPath: string;
-  pathDeps: string[];
+  /** Excludes dev-dependencies: a crate often dev-depends on its own dependent, which would make the order a cycle. */
+  pathDepDirs: string[];
 }
 
 /** Repository-level dirty state, resolved once per run and reused for every crate's `--allow-dirty`. */
@@ -28,8 +36,12 @@ async function isCratePublished(name: string, version: string): Promise<boolean>
       signal: AbortSignal.timeout(CRATES_IO_API_TIMEOUT_MS),
       headers: { 'User-Agent': CRATES_IO_USER_AGENT },
     });
-    if (response.status === 200) return true;
-    if (response.status === 404) return false;
+    if (response.status === 200) {
+      return true;
+    }
+    if (response.status === 404) {
+      return false;
+    }
     debug(`crates.io published-check returned ${response.status} for ${name}@${version}, will attempt publish`);
     return false;
   } catch (error) {
@@ -40,7 +52,6 @@ async function isCratePublished(name: string, version: string): Promise<boolean>
   }
 }
 
-// Check if git working directory has uncommitted changes
 async function isGitWorkingDirDirty(cwd: string): Promise<boolean> {
   try {
     const status = await createGitCli().status({ porcelain: true, cwd });
@@ -50,7 +61,6 @@ async function isGitWorkingDirDirty(cwd: string): Promise<boolean> {
   }
 }
 
-/** Error strategy: FAIL-FAST. First publish failure aborts the stage. */
 export const cargoRegistry: Registry<CargoTarget, CargoSession> = {
   id: 'cargo',
   displayName: 'crates.io',
@@ -69,14 +79,10 @@ export const cargoRegistry: Registry<CargoTarget, CargoSession> = {
   },
 
   async discover(ctx: PipelineContext): Promise<CargoTarget[]> {
-    const crates = findCrates(
-      ctx.input.updates.map((u) => ({ dir: path.dirname(path.resolve(ctx.cwd, u.filePath)), ...u })),
-    );
-    return orderCrates(crates, ctx.config.cargo.publishOrder);
+    return orderCrates(findCrates(ctx.cwd, ctx.input.updates), ctx.config.cargo.publishOrder);
   },
 
   async prepare(ctx: PipelineContext, session: CargoSession): Promise<void> {
-    // Working-directory dirtiness is a repository-level property, resolved once for all crates.
     session.isDirty = await isGitWorkingDirDirty(ctx.cwd);
   },
 
@@ -94,40 +100,51 @@ export const cargoRegistry: Registry<CargoTarget, CargoSession> = {
 
   async publish(target: CargoTarget, ctx: PipelineContext, session: CargoSession): Promise<void> {
     const publishArgs = ['publish', '--manifest-path', target.manifestPath];
-    if (ctx.config.cargo.noVerify) publishArgs.push('--no-verify');
-    if (session.isDirty) publishArgs.push('--allow-dirty');
+    if (ctx.config.cargo.noVerify) {
+      publishArgs.push('--no-verify');
+    }
+    if (session.isDirty) {
+      publishArgs.push('--allow-dirty');
+    }
 
     await execCommand('cargo', publishArgs, {
       cwd: ctx.cwd,
       dryRun: ctx.cliOptions.dryRun,
       label: `cargo publish ${target.packageName}@${target.version}`,
-      timeout: 30 * 60 * 1000, // 30 minutes timeout
+      timeout: 30 * 60 * 1000,
     });
   },
 };
 
-function findCrates(updates: Array<{ newVersion: string; filePath: string; dir: string }>): CargoTarget[] {
+function findCrates(cwd: string, updates: VersionPackageUpdate[]): CargoTarget[] {
   const crates: CargoTarget[] = [];
 
   for (const update of updates) {
-    const cargoPath = path.join(update.dir, 'Cargo.toml');
-    if (!fs.existsSync(cargoPath)) {
+    const cargoPath = findBumpedManifest(cwd, update, 'Cargo.toml');
+    if (!cargoPath) {
       continue;
     }
 
     try {
       const cargo = parseCargoToml(cargoPath);
 
-      if (!cargo.package?.name) {
+      if (!isCrateVersioned(cargo)) {
+        continue;
+      }
+      if (!isCratePublishable(cargo)) {
+        debug(`Skipping crate ${cargo.package.name}: publish = false`);
         continue;
       }
 
       crates.push({
         packageName: cargo.package.name,
+        updatePackageName: update.packageName,
         version: update.newVersion,
-        dir: update.dir,
+        dir: path.dirname(cargoPath),
         manifestPath: cargoPath,
-        pathDeps: extractPathDeps(cargo),
+        pathDepDirs: findCargoPathDependencies(cargoPath)
+          .filter((dependency) => dependency.kind !== 'dev-dependencies')
+          .map((dependency) => dependency.dir),
       });
     } catch {
       // Skip unparseable Cargo.toml
@@ -150,7 +167,6 @@ function orderCrates(crates: CargoTarget[], explicitOrder: string[]): CargoTarge
       }
     }
 
-    // Append remaining crates not in explicit order
     for (const crate of byName.values()) {
       ordered.push(crate);
     }
@@ -158,22 +174,29 @@ function orderCrates(crates: CargoTarget[], explicitOrder: string[]): CargoTarge
     return ordered;
   }
 
-  // Auto-detect order via topological sort based on path dependencies
   return topologicalSort(crates);
+}
+
+export function cratePathDeps(crates: CargoTarget[]): Map<string, string[]> {
+  // `path` deps are directories, so map each crate's directory back to its name.
+  const nameByDir = new Map(crates.map((c) => [path.resolve(c.dir), c.packageName]));
+  return new Map(
+    crates.map((c) => [
+      c.packageName,
+      c.pathDepDirs.map((dir) => nameByDir.get(dir)).filter((name): name is string => name !== undefined),
+    ]),
+  );
 }
 
 function topologicalSort(crates: CargoTarget[]): CargoTarget[] {
   const byName = new Map(crates.map((c) => [c.packageName, c]));
-  // Map each crate's directory to its name so `path:` deps (which are paths) resolve to crate names.
-  const nameByDir = new Map(crates.map((c) => [path.resolve(c.dir), c.packageName]));
+  const deps = cratePathDeps(crates);
 
   const graphPackages: GraphPackage[] = crates.map((c) => ({
     name: c.packageName,
     dir: c.dir,
     ecosystem: 'cargo',
-    deps: c.pathDeps
-      .map((depPath) => nameByDir.get(path.resolve(c.dir, depPath)))
-      .filter((name): name is string => name !== undefined),
+    deps: deps.get(c.packageName) ?? [],
   }));
 
   const graph = buildDependencyGraph(graphPackages);

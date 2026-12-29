@@ -5,13 +5,12 @@ export default mergeConfig(
   baseConfig,
   defineConfig({
     test: {
-      include: ['test/**/*.spec.ts'],
+      include: ['**/*.spec.ts'],
+      // Under a full turbo run, the first import of the notes pipeline can exceed the 5s default.
+      testTimeout: 15_000,
       coverage: {
+        thresholds: { lines: 85, functions: 89, branches: 81, statements: 85 },
         exclude: [
-          '**/*.spec.ts',
-          '**/*.test.ts',
-          '**/types.ts',
-          'src/index.ts',
           'src/cli.ts',
           'src/llm/anthropic.ts',
           'src/llm/openai.ts',
@@ -19,25 +18,13 @@ export default mergeConfig(
           'src/llm/openai-compatible.ts',
           'src/llm/base.ts',
           'src/llm/provider.ts',
-          'src/input/git-log.ts',
-          'src/input/index.ts',
-          'src/monorepo/index.ts',
           'src/monorepo/aggregator.ts',
-          'src/output/index.ts',
-          'src/output/github-release.ts',
-          'src/templates/index.ts',
           'src/templates/ejs.ts',
           'src/templates/handlebars.ts',
           'src/templates/liquid.ts',
           'src/templates/loader.ts',
           'src/core/pipeline.ts',
         ],
-        thresholds: {
-          lines: 50,
-          functions: 55,
-          branches: 45,
-          statements: 50,
-        },
       },
     },
   }),

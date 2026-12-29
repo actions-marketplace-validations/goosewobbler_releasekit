@@ -12,7 +12,7 @@ vi.mock('../../src/llm/index.js', async (importOriginal) => {
 vi.mock('node:fs');
 
 // ---------------------------------------------------------------------------
-// Input fixture — representative entries that exercise all render features
+// Input fixture - representative entries that exercise all render features
 // ---------------------------------------------------------------------------
 
 const sampleInput: ChangelogInput = {
@@ -37,44 +37,40 @@ const sampleInput: ChangelogInput = {
 };
 
 // Deterministic enhanceAndCategorize response.
-// Exercises: breaking re-routing, leadIn phrases, scope grouping (ipc×2).
+// Exercises: breaking re-routing and leadIn phrases.
 const MOCK_RESPONSE = JSON.stringify({
   entries: [
     {
+      index: 0,
       description: 'Rename connect() to initialize()',
-      category: 'Breaking',
+      category: 'Changed',
       scope: null,
-      breaking: true,
       leadIn: 'API rename',
     },
     {
+      index: 1,
       description: 'Add deep link support via triggerDeeplink()',
       category: 'New',
       scope: 'ipc',
-      breaking: null,
       leadIn: 'Deeplink testing',
     },
-    { description: 'Add mock IPC support', category: 'New', scope: 'ipc', breaking: null, leadIn: null },
+    { index: 2, description: 'Add mock IPC support', category: 'New', scope: 'ipc', leadIn: null },
     {
+      index: 3,
       description: 'Resolve memory leak in renderer process',
       category: 'Fixed',
       scope: null,
-      breaking: null,
       leadIn: null,
     },
     {
+      index: 4,
       description: 'Migrate bundler to esbuild 0.20',
       category: 'Developer',
       scope: null,
-      breaking: null,
       leadIn: null,
     },
   ],
 });
-
-// ---------------------------------------------------------------------------
-// Snapshot test
-// ---------------------------------------------------------------------------
 
 describe('Pipeline: render snapshot', () => {
   beforeEach(() => {
@@ -83,7 +79,7 @@ describe('Pipeline: render snapshot', () => {
     vi.mocked(fs.writeFileSync).mockReturnValue(undefined);
   });
 
-  it('should render Breaking first, scope groups, and leadIn phrases', async () => {
+  it('should render Breaking first and leadIn phrases', async () => {
     const { createProvider } = await import('../../src/llm/index.js');
     const mockProvider: LLMProvider = {
       name: 'mock',
@@ -105,28 +101,31 @@ describe('Pipeline: render snapshot', () => {
             provider: 'mock',
             model: 'mock',
             tasks: { categorize: true, enhance: true },
-            examples: 0, // disable GitHub release fetching
+            examples: 0,
           },
         },
       },
       false,
     );
 
-    expect(result.packageNotes['@acme/app']).toMatchInlineSnapshot(`
-      "## [2.0.0] - 2026-01-15
+    expect(result.releaseNotes?.['@acme/app']).toMatchInlineSnapshot(`
+      "## [@acme/app@2.0.0] - 2026-01-15
 
       ### Breaking
-      - **BREAKING** **API rename**: Rename connect() to initialize()
+
+      - **API rename**: Rename connect() to initialize()
 
       ### New
-      **ipc**:
+
       - **Deeplink testing**: Add deep link support via triggerDeeplink()
-      - Add mock IPC support
+      - **ipc**: Add mock IPC support
 
       ### Fixed
+
       - Resolve memory leak in renderer process
 
       ### Developer
+
       - Migrate bundler to esbuild 0.20
       "
     `);

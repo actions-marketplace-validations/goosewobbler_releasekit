@@ -8,32 +8,25 @@ interface RunOptions {
   timeout?: number;
 }
 
-/** A recorded invocation: the argv git would have run, plus the per-call options. */
 interface Call {
   args: string[];
   options: RunOptions;
 }
 
-/**
- * A hand-built {@link GitRunner} stand-in (the analogue of forge's `makeOctokit`). It records every
- * argv array, returns canned stdout/stderr, and can be told to reject — so a test asserts on the exact
- * arguments without spawning a real `git`.
- */
 function makeRunner(responses: { stdout?: string; stderr?: string; reject?: unknown } = {}) {
   const calls: Call[] = [];
   const run: GitRunner = vi.fn(async (args, options) => {
     calls.push({ args, options });
-    if (responses.reject !== undefined) throw responses.reject;
+    if (responses.reject !== undefined) {
+      throw responses.reject;
+    }
     return { stdout: responses.stdout ?? '', stderr: responses.stderr ?? '' };
   });
   return { run, calls };
 }
 
-/** A Node exec-style error: numeric `code` is an exit status; `stderr` carries git's message. */
 const exitError = (code: number, stderr = '') => Object.assign(new Error(`exit ${code}`), { code, stderr });
-/** A missing-binary spawn error. */
 const enoent = () => Object.assign(new Error('spawn git ENOENT'), { code: 'ENOENT' });
-/** A timeout kill from execFile's `timeout` option. */
 const timeoutKill = () => Object.assign(new Error('killed'), { killed: true, signal: 'SIGTERM' });
 
 describe('GitCli queries', () => {
@@ -66,6 +59,13 @@ describe('GitCli queries', () => {
     expect(calls[0].args).toEqual(['rev-parse', 'HEAD']);
   });
 
+  it('should read whether the repository is shallow from rev-parse --is-shallow-repository', async () => {
+    const { run, calls } = makeRunner({ stdout: 'true\n' });
+    expect(await new GitCli(run).isShallow('/r')).toBe(true);
+    expect(calls[0].args).toEqual(['rev-parse', '--is-shallow-repository']);
+    expect(await new GitCli(makeRunner({ stdout: 'false\n' }).run).isShallow()).toBe(false);
+  });
+
   it('should return the remote url, trimmed', async () => {
     const { run, calls } = makeRunner({ stdout: 'git@github.com:o/r.git\n' });
     expect(await new GitCli(run).remoteUrl('origin', '/r')).toBe('git@github.com:o/r.git');
@@ -92,6 +92,12 @@ describe('GitCli queries', () => {
     const { run, calls } = makeRunner({ stdout: 'v1\n' });
     await new GitCli(run).listTags();
     expect(calls[0].args).toEqual(['tag']);
+  });
+
+  it('should list only tags reachable from a ref when merged is given', async () => {
+    const { run, calls } = makeRunner({ stdout: 'v1\n' });
+    await new GitCli(run).listTags({ sort: '-creatordate', merged: 'HEAD' });
+    expect(calls[0].args).toEqual(['tag', '--sort=-creatordate', '--merged=HEAD']);
   });
 
   it('should return the nearest tag from describe, trimmed', async () => {
@@ -126,16 +132,26 @@ describe('GitCli queries', () => {
     expect(await new GitCli(no.run).isAncestor('a', 'b')).toBe(false);
   });
 
-  it('should count commits, appending the path after -- when given', async () => {
-    const { run, calls } = makeRunner({ stdout: '7\n' });
-    expect(await new GitCli(run).countCommits('v1..HEAD', { path: 'packages/git' })).toBe(7);
-    expect(calls[0].args).toEqual(['rev-list', '--count', 'v1..HEAD', '--', 'packages/git']);
+  it('should return the merge base, trimmed', async () => {
+    const { run, calls } = makeRunner({ stdout: 'abc123\n' });
+    expect(await new GitCli(run).mergeBase('HEAD', 'origin/main', '/r')).toBe('abc123');
+    expect(calls[0].args).toEqual(['merge-base', 'HEAD', 'origin/main']);
   });
 
-  it('should count commits without a path and default unparseable output to 0', async () => {
-    const { run, calls } = makeRunner({ stdout: '\n' });
-    expect(await new GitCli(run).countCommits('v1..HEAD')).toBe(0);
-    expect(calls[0].args).toEqual(['rev-list', '--count', 'v1..HEAD']);
+  it('should return null from mergeBase when the refs share no history or one does not resolve', async () => {
+    const { run } = makeRunner({ reject: exitError(1) });
+    expect(await new GitCli(run).mergeBase('HEAD', 'origin/missing')).toBeNull();
+  });
+
+  it('should throw from mergeBase when the git binary is missing', async () => {
+    const { run } = makeRunner({ reject: enoent() });
+    await expect(new GitCli(run).mergeBase('HEAD', 'origin/main')).rejects.toBeInstanceOf(GitError);
+  });
+
+  it('should list the commits no other given commit descends from', async () => {
+    const { run, calls } = makeRunner({ stdout: 'b\nc\n' });
+    expect(await new GitCli(run).independent(['a', 'b', 'c'], '/r')).toEqual(['b', 'c']);
+    expect(calls[0].args).toEqual(['merge-base', '--independent', 'a', 'b', 'c']);
   });
 
   it('should build a git log argv with format, extraArgs, range, and paths in order', async () => {
@@ -157,10 +173,38 @@ describe('GitCli queries', () => {
     expect(calls[0].args).toEqual(['log']);
   });
 
-  it('should list changed paths from diff-tree, splitting and dropping empties', async () => {
-    const { run, calls } = makeRunner({ stdout: 'a.ts\nb.ts\n\n' });
-    expect(await new GitCli(run).diffTreeNames('sha1', '/r')).toEqual(['a.ts', 'b.ts']);
-    expect(calls[0].args).toEqual(['diff-tree', '--no-commit-id', '--name-only', '-r', 'sha1']);
+  it('should read a file at a ref relative to cwd, or null when it is missing there', async () => {
+    const { run, calls } = makeRunner({ stdout: '{"version":"1.0.0"}\n' });
+    expect(await new GitCli(run).readFileAt('sha1^1', 'packages/a/package.json', '/r')).toBe('{"version":"1.0.0"}\n');
+    expect(calls[0].args).toEqual(['cat-file', 'blob', 'sha1^1:./packages/a/package.json']);
+
+    const missing = makeRunner({ reject: exitError(128, 'path does not exist') });
+    expect(await new GitCli(missing.run).readFileAt('sha1', 'nope.json')).toBeNull();
+  });
+
+  it('should list tracked files NUL-separated, passing pathspecs after --', async () => {
+    const { run, calls } = makeRunner({ stdout: '../Cargo.lock\0app/Cargo.lock\0' });
+    expect(await new GitCli(run).lsFiles({ paths: [':(top,glob)**/Cargo.lock'], cwd: '/r/crates' })).toEqual([
+      '../Cargo.lock',
+      'app/Cargo.lock',
+    ]);
+    expect(calls[0].args).toEqual(['ls-files', '-z', '--', ':(top,glob)**/Cargo.lock']);
+    expect(calls[0].options.cwd).toBe('/r/crates');
+  });
+
+  it('should list only modified and untracked, non-ignored files when asked for changed files', async () => {
+    const { run, calls } = makeRunner({ stdout: 'package.json\0CHANGELOG.md\0' });
+    expect(await new GitCli(run).lsFiles({ changed: true, cwd: '/r' })).toEqual(['package.json', 'CHANGELOG.md']);
+    expect(calls[0].args).toEqual(['ls-files', '-z', '--modified', '--others', '--exclude-standard']);
+  });
+
+  it('should answer isIgnored via check-ignore -q exit code, passing the file after --', async () => {
+    const ignored = makeRunner();
+    expect(await new GitCli(ignored.run).isIgnored('/r/Cargo.lock', '/r')).toBe(true);
+    expect(ignored.calls[0].args).toEqual(['check-ignore', '-q', '--', '/r/Cargo.lock']);
+    expect(ignored.calls[0].options).toEqual({ cwd: '/r', ignoreOutput: true });
+    const notIgnored = makeRunner({ reject: exitError(1) });
+    expect(await new GitCli(notIgnored.run).isIgnored('Cargo.lock')).toBe(false);
   });
 
   it('should run for-each-ref with format, and append sort/pattern when given', async () => {
@@ -183,17 +227,45 @@ describe('GitCli queries', () => {
   it('should answer remoteBranchExists via ls-remote --exit-code exit code', async () => {
     const yes = makeRunner();
     expect(await new GitCli(yes.run).remoteBranchExists('origin', 'release/next', '/r')).toBe(true);
-    expect(yes.calls[0].args).toEqual([
-      'ls-remote',
-      '--exit-code',
-      '--heads',
-      '--end-of-options',
-      'origin',
-      'release/next',
-    ]);
+    expect(yes.calls[0].args).toEqual(['ls-remote', '--exit-code', '--heads', '--', 'origin', 'release/next']);
 
     const no = makeRunner({ reject: exitError(2) });
     expect(await new GitCli(no.run).remoteBranchExists('origin', 'absent')).toBe(false);
+  });
+
+  it('should map each remote tag to its commit, peeling annotated tags', async () => {
+    const { run, calls } = makeRunner({
+      stdout: [
+        'aaa\trefs/tags/v1.0.0',
+        'ttt\trefs/tags/v2.0.0',
+        'bbb\trefs/tags/v2.0.0^{}',
+        'ccc\trefs/tags/@scope/pkg@v1.0.0',
+      ].join('\n'),
+    });
+    expect(await new GitCli(run).remoteTags('origin', '/r')).toEqual({
+      'v1.0.0': 'aaa',
+      'v2.0.0': 'bbb',
+      '@scope/pkg@v1.0.0': 'ccc',
+    });
+    expect(calls[0].args).toEqual(['ls-remote', '--tags', '--', 'origin']);
+  });
+
+  it('should answer hasStagedChanges via diff --cached --quiet exit code', async () => {
+    const clean = makeRunner();
+    expect(await new GitCli(clean.run).hasStagedChanges('/r')).toBe(false);
+    expect(clean.calls[0].args).toEqual(['diff', '--cached', '--quiet']);
+    expect(clean.calls[0].options).toEqual({ cwd: '/r', ignoreOutput: true });
+
+    const staged = makeRunner({ reject: exitError(1) });
+    expect(await new GitCli(staged.run).hasStagedChanges()).toBe(true);
+  });
+
+  it('should throw from hasStagedChanges when git fails rather than report staged changes', async () => {
+    const failed = makeRunner({ reject: exitError(128, 'not a git repository') });
+    await expect(new GitCli(failed.run).hasStagedChanges()).rejects.toBeInstanceOf(GitError);
+
+    const missing = makeRunner({ reject: enoent() });
+    await expect(new GitCli(missing.run).hasStagedChanges()).rejects.toBeInstanceOf(GitError);
   });
 });
 
@@ -222,6 +294,12 @@ describe('GitCli mutations', () => {
     expect(calls[0].args).toEqual(['commit', '-m', 'chore: release', '--no-verify', '--', 'CHANGELOG.md']);
   });
 
+  it('should pass --allow-empty when requested', async () => {
+    const { run, calls } = makeRunner();
+    await new GitCli(run).commit('chore: release preparation', { allowEmpty: true });
+    expect(calls[0].args).toEqual(['commit', '-m', 'chore: release preparation', '--allow-empty']);
+  });
+
   it('should commit with a bare -m when no options are given', async () => {
     const { run, calls } = makeRunner();
     await new GitCli(run).commit('feat: x');
@@ -240,10 +318,28 @@ describe('GitCli mutations', () => {
     expect(calls[0].args).toEqual(['tag', 'v1.0.0']);
   });
 
+  it('should replace an existing tag with force', async () => {
+    const { run, calls } = makeRunner();
+    await new GitCli(run).tag('v1.0.0', { message: 'release v1.0.0', force: true });
+    expect(calls[0].args).toEqual(['tag', '-f', '-a', 'v1.0.0', '-m', 'release v1.0.0']);
+  });
+
   it('should fetch from the named remote', async () => {
     const { run, calls } = makeRunner();
     await new GitCli(run).fetch('origin', { cwd: '/r' });
-    expect(calls[0].args).toEqual(['fetch', '--end-of-options', 'origin']);
+    expect(calls[0].args).toEqual(['fetch', '--', 'origin']);
+  });
+
+  it('should pass --prune when prune is set', async () => {
+    const { run, calls } = makeRunner();
+    await new GitCli(run).fetch('origin', { prune: true });
+    expect(calls[0].args).toEqual(['fetch', '--prune', '--', 'origin']);
+  });
+
+  it('should force-fetch every tag when tags is set', async () => {
+    const { run, calls } = makeRunner();
+    await new GitCli(run).fetch('origin', { tags: true });
+    expect(calls[0].args).toEqual(['fetch', '--tags', '--force', '--', 'origin']);
   });
 
   it('should checkout a ref, using -B when create is set', async () => {
@@ -289,6 +385,37 @@ describe('GitCli.push', () => {
     expect(calls[0].options.timeout).toBe(5_000);
   });
 
+  it('should pin --force-with-lease to an expected SHA when given a lease', async () => {
+    const { run, calls } = makeRunner();
+    await new GitCli(run).push({
+      remote: 'origin',
+      ref: ':release/next',
+      forceWithLease: { ref: 'release/next', expect: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' },
+    });
+    expect(calls[0].args).toEqual([
+      'push',
+      '--force-with-lease=release/next:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      '--end-of-options',
+      'origin',
+      ':release/next',
+    ]);
+  });
+
+  it.each(['', 'main', 'abc123'])(
+    'should refuse a lease whose expect is %j rather than a commit SHA',
+    async (expect_) => {
+      const { run, calls } = makeRunner();
+      await expect(
+        new GitCli(run).push({
+          remote: 'origin',
+          ref: ':release/next',
+          forceWithLease: { ref: 'release/next', expect: expect_ },
+        }),
+      ).rejects.toBeInstanceOf(GitError);
+      expect(calls).toHaveLength(0);
+    },
+  );
+
   it('should prefer --force-with-lease over --force and include --tags', async () => {
     const { run, calls } = makeRunner();
     await new GitCli(run).push({ remote: 'origin', force: true, forceWithLease: true, tags: true });
@@ -311,6 +438,12 @@ describe('GitCli option-injection guard', () => {
   it('should refuse a leading-dash remote in fetch and never call the runner', async () => {
     const { run } = makeRunner();
     await expect(new GitCli(run).fetch('--upload-pack=evil')).rejects.toBeInstanceOf(GitError);
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('should refuse a leading-dash ref in mergeBase and never call the runner', async () => {
+    const { run } = makeRunner();
+    await expect(new GitCli(run).mergeBase('HEAD', '--output=evil')).rejects.toThrow(/looks like an option/);
     expect(run).not.toHaveBeenCalled();
   });
 
@@ -338,12 +471,6 @@ describe('GitCli option-injection guard', () => {
     expect(run).not.toHaveBeenCalled();
   });
 
-  it('should refuse a leading-dash commit in diffTreeNames and never call the runner', async () => {
-    const { run } = makeRunner();
-    await expect(new GitCli(run).diffTreeNames('--output=evil')).rejects.toBeInstanceOf(GitError);
-    expect(run).not.toHaveBeenCalled();
-  });
-
   it('should refuse a leading-dash pattern in forEachRef and never call the runner', async () => {
     const { run } = makeRunner();
     await expect(new GitCli(run).forEachRef({ format: '%(refname)', pattern: '--evil' })).rejects.toBeInstanceOf(
@@ -355,7 +482,7 @@ describe('GitCli option-injection guard', () => {
   it('should still run a normal value through the guard unharmed', async () => {
     const { run, calls } = makeRunner();
     await new GitCli(run).fetch('origin');
-    expect(calls[0].args).toEqual(['fetch', '--end-of-options', 'origin']);
+    expect(calls[0].args).toEqual(['fetch', '--', 'origin']);
   });
 });
 
@@ -390,14 +517,12 @@ describe('redactUrlCredentials', () => {
     expect(redactUrlCredentials('git push https://user:pw@host/a failed: https://user:pw@host/a')).toBe(
       'git push https://***@host/a failed: https://***@host/a',
     );
-    // No userinfo → unchanged; scp-style remotes have no scheme:// and carry no inline secret.
+    // scp-style remotes have no `://` and carry no inline secret.
     expect(redactUrlCredentials('https://github.com/o/r.git')).toBe('https://github.com/o/r.git');
     expect(redactUrlCredentials('git@github.com:o/r.git')).toBe('git@github.com:o/r.git');
   });
 
   it('should scan a long adversarial input linearly (no polynomial-regex ReDoS)', () => {
-    // A long scheme-like run with no `://…@` span must return promptly and unchanged; the fixed
-    // `://` anchor + negated class give a linear scan (guards the CodeQL polynomial-regex alert).
     const long = 'a'.repeat(200_000);
     expect(redactUrlCredentials(long)).toBe(long);
   });

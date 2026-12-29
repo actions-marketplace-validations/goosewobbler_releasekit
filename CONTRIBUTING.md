@@ -4,8 +4,8 @@ Thank you for your interest in contributing! This guide covers everything you ne
 
 ## Prerequisites
 
-- **Node.js** ≥18 (LTS recommended)
-- **pnpm** ≥10 (`npm install -g pnpm`)
+- **Node.js** 22.12 or later
+- **pnpm** 12 ([installation](https://pnpm.io/installation))
 - **Git**
 - **Rust + Cargo** — only needed if working on Cargo.toml support in `@releasekit/version` or
   `@releasekit/publish`
@@ -40,8 +40,8 @@ Examples: `feature/cargo-workspace-support`, `fix/version-tag-not-found`, `docs/
 ### Working on a specific package
 
 ```bash
-# Build only one package (and its dependencies)
-pnpm --filter @releasekit/version build
+# Build one package and its dependencies
+pnpm turbo run build --filter=@releasekit/version
 
 # Run tests for one package
 pnpm --filter @releasekit/version test
@@ -64,9 +64,10 @@ Optional footer(s)
 ```
 
 **Types:** `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`,
-`revert`
+`revert`, `e2e`
 
-**Scopes:** `version`, `notes`, `publish`, `config`, `core`, `ci`, `deps`, `root`
+**Scopes:** optional, and usually the package name: `version`, `notes`, `publish`, `release`, `config`, `core`,
+`forge`, `git`. Others in use include `ci`, `action`, `examples` and `deps`.
 
 **Examples:**
 ```
@@ -90,34 +91,34 @@ PR titles are validated by the `pr-title.yml` CI workflow. Since PRs are squash-
 
 ### Style
 
-- Formatting and linting are handled by [Biome](https://biomejs.dev/) — no Prettier or ESLint
-- 2-space indentation, single quotes, trailing commas
+- [Biome](https://biomejs.dev/) formats and lints the repo, and ESLint adds a few rules for `packages/**/*.ts`; the commit hook runs both on staged files
 - Run `pnpm lint` before pushing; CI will reject formatting errors
-
-### Project structure
-
-Each package follows the same layout:
-
-```
-packages/<name>/
-├── src/           # TypeScript source
-├── test/
-│   └── unit/      # Vitest unit tests
-├── dist/          # Built output (gitignored)
-├── package.json
-├── tsconfig.json
-└── README.md
-```
 
 ## Testing
 
 - Tests are written with [Vitest](https://vitest.dev/)
-- Run the full suite: `pnpm test`
+- Run the main suite: `pnpm test` (see [Beyond `pnpm test`](#beyond-pnpm-test) for the rest)
 - Run a single package: `pnpm --filter @releasekit/version test`
+- Only its unit or integration tests: `pnpm --filter @releasekit/version test:unit` or `test:integration`
 - Coverage: `pnpm --filter @releasekit/version test:coverage`
 
-All new features and bug fixes should include tests. Pull requests that reduce coverage will be
-asked to add tests before merging.
+All new features and bug fixes should include tests. Test through the path a user hits, such as a CLI command or a
+package's exported API, not only the helper underneath. CI fails a pull request that drops a package's coverage below
+its threshold.
+
+### Beyond `pnpm test`
+
+`pnpm test` covers most changes. CI also runs slower suites. Run the matching one locally, after `pnpm build`, if you change:
+
+- **the version CLI:** `pnpm --filter @releasekit/version test:integration`
+- **the standing-PR flow:** `pnpm --filter @releasekit/release test:integration`
+- **the release CLI:** `pnpm test:action:preview` and `pnpm test:action:release`
+- **a CLI's behaviour or what a package ships:** `pnpm exec tsx scripts/test-packages.ts` and `pnpm exec tsx scripts/test-e2e.ts`
+
+### Generated files
+
+`releasekit.schema.json` and `docs/configuration.md` are generated from `packages/config/src/schema.ts`. After changing it,
+run `pnpm schema:gen && pnpm docs:config` and commit the result. CI fails if either is out of date.
 
 ## Pull Request Process
 
@@ -132,13 +133,12 @@ Conventional Commits format.
 
 ## Release Process
 
-Releases are fully automated via GitHub Actions:
+ReleaseKit releases itself. Each merge to `main` updates the standing release PR on `release/next`, and merging that PR
+publishes the release:
 
 1. `@releasekit/version` calculates the next version from commit history and updates package files
 2. `@releasekit/notes` generates changelogs
 3. `@releasekit/publish` publishes to npm (with OIDC provenance) and creates GitHub releases
-
-For first-time setup of the release pipeline in a fork, see [BOOTSTRAP.md](./BOOTSTRAP.md).
 
 ## Code of Conduct
 

@@ -1,12 +1,7 @@
 # Copy to: .github/workflows/release.yml
 #
-# Label-driven release: a merged PR only releases when it carries a `bump:*`
-# label. Conventional commits still determine the changelog; the label is the
-# gate that decides whether (and at what magnitude) to release.
-#
-# The gate below is a workflow-level guard, so the label names are hardcoded to
-# releasekit's defaults. `releasekit release` re-reads ci.labels from config and
-# is the authoritative check — keep the two in sync if you customise the names.
+# A merged PR releases only with a `bump:*` label, which sets the magnitude, or
+# `release:graduate`. Conventional commits still determine the changelog.
 name: Release
 
 on:
@@ -17,25 +12,28 @@ on:
 permissions:
   contents: write
   id-token: write # npm OIDC trusted publishing
-  pull-requests: read # gate reads the merged PR's labels
+  pull-requests: read # releasekit release reads the merged PR's labels
 
 jobs:
   release:
     runs-on: ubuntu-latest
-    # Gate: only run for a merged PR that carries a bump:* label.
+    # Workflow `if` can't read config, so the label names are hardcoded to
+    # releasekit's defaults. `releasekit release` re-reads ci.labels and is the
+    # authoritative check - keep the two in sync if you customise the names.
     if: >
       github.event.pull_request.merged == true &&
       (contains(github.event.pull_request.labels.*.name, 'bump:patch') ||
        contains(github.event.pull_request.labels.*.name, 'bump:minor') ||
-       contains(github.event.pull_request.labels.*.name, 'bump:major'))
+       contains(github.event.pull_request.labels.*.name, 'bump:major') ||
+       contains(github.event.pull_request.labels.*.name, 'release:graduate'))
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - uses: pnpm/action-setup@v6
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: pnpm
@@ -43,13 +41,8 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      # setup-node's registry-url writes a .npmrc with `_authToken=${NODE_AUTH_TOKEN}`.
-      # With OIDC that var is empty, so npm fails ENEEDAUTH instead of the OIDC exchange.
-      # Remove it before publishing. (Drop this step if you publish with NODE_AUTH_TOKEN.)
-      - name: Remove token-based .npmrc so OIDC can take over
-        run: rm -f .npmrc
-
-      - run: pnpm exec releasekit release
+      - name: Release
+        run: pnpm exec releasekit release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }} # only if not using OIDC

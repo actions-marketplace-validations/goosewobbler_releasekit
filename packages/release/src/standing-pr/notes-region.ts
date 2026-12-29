@@ -1,30 +1,28 @@
-import { extractNotesRegion, wrapNotesRegion } from '@releasekit/core';
+import {
+  escapeChangelogMentions,
+  extractNotesRegion,
+  hasUnterminatedNotesRegion,
+  type VersionOutput,
+  warn,
+  wrapNotesRegion,
+} from '@releasekit/core';
 
-/**
- * The editable release-notes region of a standing-PR body. The bot seeds one keyed sub-region per
- * package; a human edits the prose between the markers; the bot extracts it back by marker slicing
- * (never by parsing the prose) so edits survive the body being regenerated and force-pushed.
- *
- * Per-package keying lets a multi-package standing PR carry several independently-editable blocks,
- * and lets `publishFromManifest` pull each package's notes out by name at merge time.
- */
+/** Edits are read back by marker slicing, never by parsing prose, so they survive the body being regenerated. */
 const REGION_HEADING = '## Release Notes';
 const REGION_HINT =
   '> Edit the release notes for each package below before merging. Keep the `<!-- releasekit-notes... -->` marker comments — they delimit the editable region.';
 
 /**
- * Upper bound on a single package's rendered release notes. Release notes are otherwise unbounded
- * (the LLM output isn't length-capped, and raw commit bodies flow through), so an inflated note —
- * accidental or adversarial — could push the standing-PR body past GitHub's hard limit and wedge
- * every update. Generous enough that normal notes are untouched; a note beyond it is trimmed
- * at a line boundary with an explicit marker.
+ * Notes are otherwise unbounded (LLM output, raw commit bodies), so one inflated note could push the standing-PR body
+ * past GitHub's limit and wedge every update.
  */
 export const MAX_NOTES_CHARS_PER_PACKAGE = 8000;
 const NOTES_TRUNCATION_MARKER = '\n\n…(truncated)';
 
-/** Trim one package's notes to {@link MAX_NOTES_CHARS_PER_PACKAGE}, on a line boundary where possible. */
 export function truncatePackageNotes(notes: string): string {
-  if (notes.length <= MAX_NOTES_CHARS_PER_PACKAGE) return notes;
+  if (notes.length <= MAX_NOTES_CHARS_PER_PACKAGE) {
+    return notes;
+  }
   const budget = MAX_NOTES_CHARS_PER_PACKAGE - NOTES_TRUNCATION_MARKER.length;
   const slice = notes.slice(0, budget);
   const lastNewline = slice.lastIndexOf('\n');
@@ -32,32 +30,48 @@ export function truncatePackageNotes(notes: string): string {
   return `${kept}${NOTES_TRUNCATION_MARKER}`;
 }
 
-/** Render the editable region for the given per-package notes, with keyed markers per package. */
+/** What a region holds for `notes`: mentions escaped, so writing the body pings nobody, then capped. */
+export function regionNotesText(notes: string): string {
+  return truncatePackageNotes(escapeChangelogMentions(notes));
+}
+
 export function renderNotesRegion(notesByPackage: Record<string, string>): string {
   const packages = Object.keys(notesByPackage).sort();
-  if (packages.length === 0) return '';
+  if (packages.length === 0) {
+    return '';
+  }
 
   const lines: string[] = [REGION_HEADING, '', REGION_HINT, ''];
   for (const pkg of packages) {
-    lines.push(`### \`${pkg}\``, '', wrapNotesRegion(truncatePackageNotes(notesByPackage[pkg] ?? ''), pkg), '');
+    lines.push(`### \`${pkg}\``, '', wrapNotesRegion(regionNotesText(notesByPackage[pkg] ?? ''), pkg), '');
   }
   return lines.join('\n').trimEnd();
 }
 
-/** Extract each package's edited notes from a PR body, keyed by package name. Missing → omitted. */
-export function extractNotesRegions(body: string, packageNames: string[]): Record<string, string> {
+/** Notes are keyed by changelog packageName: `monorepo` for a sync release with neither `mainPackage` nor package-specific tags. */
+export function notesRegionKeys(versionOutput: VersionOutput): string[] {
+  return versionOutput.changelogs.map((changelog) => changelog.packageName).filter((name) => name.length > 0);
+}
+
+/** The text a region holds right after `notes` are rendered into it, to tell an untouched region from an edit. */
+export function renderedRegionText(key: string, notes: string): string | undefined {
+  return extractNotesRegion(renderNotesRegion({ [key]: notes }), key);
+}
+
+export function extractNotesRegions(body: string, versionOutput: VersionOutput): Record<string, string> {
   const result: Record<string, string> = {};
-  for (const pkg of packageNames) {
+  for (const pkg of notesRegionKeys(versionOutput)) {
+    if (hasUnterminatedNotesRegion(body, pkg)) {
+      warn(`The notes region for \`${pkg}\` is missing its end marker, so its edits are ignored.`);
+    }
     const region = extractNotesRegion(body, pkg);
-    if (region !== undefined && region.length > 0) result[pkg] = region;
+    if (region !== undefined && region.length > 0) {
+      result[pkg] = region;
+    }
   }
   return result;
 }
 
-/**
- * Merge freshly generated notes with edited notes pulled from the live PR body. Edited content wins
- * per package; packages new since the last edit (absent from `edited`) fall back to the fresh notes.
- */
 export function mergeNotesRegions(
   fresh: Record<string, string>,
   edited: Record<string, string>,

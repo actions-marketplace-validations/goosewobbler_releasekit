@@ -4,9 +4,8 @@ This guide walks through installing ReleaseKit, verifying your setup with a dry 
 
 ## Prerequisites
 
-- Node.js 22+
+- Node.js 22.12+
 - A git repository using [Conventional Commits](https://www.conventionalcommits.org/)
-- At least one git tag marking a previous release (e.g. `v0.0.0`), or no tags at all for a first release
 
 ---
 
@@ -26,7 +25,13 @@ npm install -g @releasekit/release
 pnpm add -g @releasekit/release
 ```
 
-This provides the `releasekit` command. Individual tools (`releasekit-version`, `releasekit-notes`, `releasekit-publish`) are also available if you need them independently. See the [CLI reference](./cli.md) for every command and flag.
+For CI, also add it to the project, so workflows can run `pnpm exec releasekit`:
+
+```bash
+pnpm add -D @releasekit/release
+```
+
+Either provides the `releasekit` command. Individual tools (`releasekit-version`, `releasekit-notes`, `releasekit-publish`) are also available if you need them independently. See the [CLI reference](./cli.md) for every command and flag.
 
 ---
 
@@ -38,9 +43,9 @@ Run the init command to create a `releasekit.config.json` with sensible defaults
 releasekit init
 ```
 
-Or create it manually. The minimal config for a single-package npm project:
+`init` also writes `releasekit.versions.json`, which holds each package's current version and the commit of its last release, read from the project's release tags. Check the entries it lists, then commit the file on its own: a commit that changes it doesn't count towards a release. The config keeps the shape of those tags, so the first release continues their series. See [`releasekit init`](cli.md#releasekit-init) for how it reads the tags.
 
-> Comments (`//` and `/* … */`) and trailing commas are supported. Name the file `releasekit.config.jsonc` if you want your editor to accept comments without warnings — both filenames are auto-discovered.
+`init` sets up one root changelog for a single package, or a changelog per package for a monorepo. The config for a single package:
 
 ```json
 {
@@ -54,33 +59,9 @@ Or create it manually. The minimal config for a single-package npm project:
 }
 ```
 
-For a scoped package (`@scope/name`), add `"access": "public"` — npm defaults scoped packages to restricted:
+Packages publish publicly unless `publish.npm.access` is `"restricted"`. The `$schema` line enables autocompletion and validation in editors that support JSON Schema.
 
-```json
-{
-  "publish": {
-    "npm": { "enabled": true, "access": "public" }
-  }
-}
-```
-
-The `$schema` line enables autocompletion and validation in editors that support JSON Schema.
-
-### Monorepo
-
-For a monorepo with packages under `packages/`, write a changelog per package:
-
-```json
-{
-  "$schema": "https://goosewobbler.github.io/releasekit/schema.json",
-  "notes": {
-    "changelog": { "mode": "packages" }
-  },
-  "publish": {
-    "npm": { "enabled": true }
-  }
-}
-```
+> Comments (`//` and `/* … */`) and trailing commas are supported. Name the file `releasekit.config.jsonc` if you want your editor to accept comments without warnings — both filenames are auto-discovered.
 
 ---
 
@@ -96,7 +77,7 @@ This runs the full pipeline — version analysis, changelog generation, publish 
 
 If nothing is detected, make sure:
 - Your commits follow the [Conventional Commits](https://www.conventionalcommits.org/) format (`feat:`, `fix:`, etc.)
-- There is at least one commit since the last git tag
+- There is at least one commit since the last release
 
 ---
 
@@ -109,10 +90,10 @@ releasekit release
 ```
 
 This will:
-1. Bump version in `package.json` (and `Cargo.toml` if present)
+1. Bump the version in each `package.json`, `Cargo.toml` and `pubspec.yaml`, and in `releasekit.versions.json`
 2. Generate / update `CHANGELOG.md`
 3. Create a git commit and tag
-4. Publish to npm
+4. Publish to npm, crates.io or pub.dev, depending on the package
 5. Push to remote
 6. Create a GitHub Release (draft by default)
 
@@ -140,50 +121,25 @@ In CI, both tokens are typically available as secrets or via OIDC — see the [C
 
 ## 5. Set up CI
 
-The most common setup triggers a release on every push to `main`. See the [CI setup guide](../packages/release/docs/ci-setup.md) for complete GitHub Actions workflows covering:
+The most common setup releases on every push to `main`. Set `"ci": { "releaseTrigger": "commit" }` in `releasekit.config.json`; the default, `"label"`, releases only PRs with a `bump:*` label. Then copy [`release.yml`](../examples/ci/minimal/release.yml) from [`examples/ci/minimal`](../examples/ci/minimal) into `.github/workflows/`. Its release step:
 
-- Push-to-main releases
+```yaml
+- run: pnpm exec releasekit release
+  env:
+    GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+```
+
+If you publish with an npm token rather than OIDC, drop its `id-token: write` permission and uncomment its `NODE_AUTH_TOKEN` line.
+
+For other setups, see [`examples/`](../examples/README.md) (which also covers npm instead of pnpm) and the [CI setup guide](../packages/release/docs/ci-setup.md):
+
 - Label-based triggers (release only when a PR has a `bump:patch/minor/major` label)
 - npm OIDC trusted publishing (no `NPM_TOKEN` secret required)
+- A standing release PR
 - PR preview comments
 - Prerelease workflows
 
-### Minimal CI workflow
-
-```yaml
-# .github/workflows/release.yml
-name: Release
-
-on:
-  push:
-    branches: [main]
-
-permissions:
-  contents: write
-  id-token: write
-
-jobs:
-  release:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          cache: pnpm
-          registry-url: 'https://registry.npmjs.org'
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm exec releasekit release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-```
-
-> **Using npm?** Drop the `pnpm/action-setup` step, set `cache: npm` on `setup-node`, and replace `pnpm install --frozen-lockfile` with `npm ci` and `pnpm exec` with `npx`.
-
-If you use the [label-based trigger](../packages/release/docs/ci-setup.md#label-based-trigger), create the required `bump:*`, `channel:*`, and `release:skip` labels with `releasekit labels sync` — see [Create the labels](../packages/release/docs/ci-setup.md#create-the-labels).
+If you use the [label-based trigger](../packages/release/docs/ci-setup.md#label-based-trigger), create its `bump:*`, `channel:*` and `release:graduate` labels with `releasekit labels sync` — see [Create the labels](../packages/release/docs/ci-setup.md#create-the-labels).
 
 ---
 
@@ -191,12 +147,12 @@ If you use the [label-based trigger](../packages/release/docs/ci-setup.md#label-
 
 - **[Architecture](./architecture.md)** — pipeline design, mental model, and how everything fits together
 - **[Release taxonomy](./release-taxonomy.md)** — groups vs prerequisites vs selection, for monorepos with coupled packages
-- **[CI setup guide](../packages/release/docs/ci-setup.md)** — complete workflow recipes
+- **[CI setup guide](../packages/release/docs/ci-setup.md)** — how each CI setup works, including the standing PR; the workflows are in [`examples/`](../examples/README.md)
 - **[CLI reference](./cli.md)** — every command and flag
 - **[Configuration reference](./configuration.md)** — all `releasekit.config.json` options
 - **[Troubleshooting](./troubleshooting.md)** — symptom-indexed error guide
 - **[@releasekit/notes — LLM providers](../packages/notes/docs/llm-providers.md)** — add AI-enhanced release notes
-- **[@releasekit/notes — configuration](../packages/notes/docs/configuration.md)** — changelog and release notes options
 - **[@releasekit/publish — GitHub Releases](../packages/publish/docs/github-releases.md)** — release body options
 - **[Rust / Cargo guide](./rust.md)** — Rust crate versioning and crates.io publishing
+- **[Dart / pub.dev guide](./dart.md)** — Dart/Flutter versioning and pub.dev publishing
 - **[Migration guide](./migration.md)** — from semantic-release or changesets

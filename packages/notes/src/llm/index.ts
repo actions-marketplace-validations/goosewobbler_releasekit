@@ -8,24 +8,13 @@ import { OpenAIProvider } from './openai.js';
 import { OpenAICompatibleProvider } from './openai-compatible.js';
 import type { LLMProvider } from './provider.js';
 
-export { AnthropicProvider } from './anthropic.js';
-export { BaseLLMProvider } from './base.js';
-export type { CompleteResult, LLMMessage } from './messages.js';
-export { OllamaProvider } from './ollama.js';
-export { OpenAIProvider } from './openai.js';
-export { OpenAICompatibleProvider } from './openai-compatible.js';
-export type { LLMProvider, ProviderCapabilities } from './provider.js';
-export { categorizeEntries } from './tasks/categorize.js';
-export { enhanceEntries, enhanceEntry } from './tasks/enhance.js';
-export { enhanceAndCategorize } from './tasks/enhance-and-categorize.js';
-export { generateReleaseNotes } from './tasks/release-notes.js';
-export { summarizeEntries } from './tasks/summarize.js';
+export type { LLMProvider } from './provider.js';
 
 export interface LLMContext {
   packageName?: string;
   version?: string;
   previousVersion?: string;
-  /** Workspace package names — the allow-list for `scopes.mode: 'packages'` scope validation. */
+  /** Workspace package names - the allow-list for `scopes.mode: 'packages'` scope validation. */
   packageNames?: string[];
 }
 
@@ -59,9 +48,7 @@ export interface CategorizedEntries {
 }
 
 export function createProvider(config: LLMConfig): LLMProvider {
-  // releasekit ships no default model (they rot), so a model is required. The Zod schema enforces
-  // this at config load; this guard also covers configs assembled in-process (e.g. the CLI's
-  // --llm-* flags, which bypass schema parsing) so a missing model fails loud, not silently.
+  // runPipeline checks this before any LLM task; this guard covers direct callers.
   if (!config.model) {
     throw new LLMError(
       `llm.model is required for the '${config.provider}' provider — set it to a model the provider serves.`,

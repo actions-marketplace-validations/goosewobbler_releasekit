@@ -1,6 +1,10 @@
-export { type CargoManifest, isCargoToml, parseCargoToml } from './cargo.js';
+export { type CargoManifest, isCargoToml, isCratePublishable, isCrateVersioned, parseCargoToml } from './cargo.js';
 export { ConfigError } from './errors.js';
+export { runFormatCommand } from './formatCommand.js';
 export {
+  configuredGitHubRelease,
+  configuredRefsMode,
+  findConfigFile,
   type LoadOptions,
   loadCIConfig,
   loadConfig,
@@ -12,14 +16,16 @@ export {
   loadVersionConfig,
 } from './load.js';
 export { deepMerge, mergeGitConfig } from './merge.js';
-export { filterPackagesByConfig } from './packageFiltering.js';
+export { filterPackagesByConfig, matchesDirectoryExactly } from './packageFiltering.js';
 export { parseJsonc } from './parse.js';
-export { isPubspecYaml, type PubspecManifest, parsePubspec } from './pubspec.js';
+export { isPubspecReleasable, isPubspecYaml, type PubspecManifest, parsePubspec } from './pubspec.js';
 export {
   type CargoPublishConfig,
   type ChangelogConfig,
   type CIConfig,
   type CILabelsConfig,
+  type ContributorsConfig,
+  DEFAULT_PRESET,
   type GitConfig,
   type GitHubReleaseConfig,
   type LLMCategory,
@@ -31,7 +37,9 @@ export {
   type MonorepoConfig,
   type NotesConfig,
   type NpmConfig,
+  type Preset,
   type PublishConfig,
+  PublishConfigSchema,
   type PublishGitConfig,
   type PubPublishConfig,
   type ReleaseCIConfig,
@@ -45,6 +53,8 @@ export {
   type TemplateConfig,
   type VerifyConfig,
   type VersionConfig,
+  VersionConfigSchema,
   type VersionGroup,
 } from './schema.js';
 export { loadAuth, saveAuth, substituteInObject, substituteVariables } from './substitute.js';
+export { assertLlmModel, copyUnsetEnv, runsLlmTasks } from './validation.js';

@@ -7,25 +7,17 @@ import { ConfigError } from './errors.js';
 const MAX_INPUT_LENGTH = 10000;
 
 /**
- * Inline `{env:NAME}` and `{file:REL_PATH}` references in a config string.
- *
- * Trust boundary: substituted values flow into config fields that can surface in bot-authored
- * output — tag templates, `standingPr.title`, changelog/notes text echoed into PR comments and
- * releases — so the two read primitives are scoped differently:
- * - `{env:NAME}` reads process env, the trusted-operator injection point for secrets (npm/LLM
- *   tokens). Returned verbatim; an unset variable resolves to an empty string.
- * - `{file:REL_PATH}` is confined to `rootDir` (the config file's directory). A reference that
- *   escapes it — via `..` or an absolute path outside the tree — is rejected rather than read, so a
- *   config cannot exfiltrate files such as `~/.ssh/id_rsa` or `/etc/passwd`. An in-bounds but
- *   unreadable path resolves to an empty string.
+ * Trust boundary: substituted values can surface in bot-authored output (tag templates, `standingPr.title`,
+ * notes echoed into PR comments and releases). `{env:NAME}` is the trusted operator's injection point for
+ * secrets, but `{file:REL_PATH}` is confined to `rootDir` so a config can't exfiltrate files such as
+ * `~/.ssh/id_rsa`.
  */
 export function substituteVariables(value: string, rootDir: string = process.cwd()): string {
-  // Limit input length to prevent ReDoS attacks
+  // Guards against ReDoS
   if (value.length > MAX_INPUT_LENGTH) {
     throw new Error(`Input too long: ${value.length} characters (max ${MAX_INPUT_LENGTH})`);
   }
 
-  // Use safer regex patterns with length limits for capture groups
   const envPattern = /\{env:([^}]{1,1000})\}/g;
   const filePattern = /\{file:([^}]{1,1000})\}/g;
 
@@ -54,32 +46,42 @@ export function substituteVariables(value: string, rootDir: string = process.cwd
   return result;
 }
 
-const SOLE_REFERENCE_PATTERN = /^\{(?:env|file):[^}]+\}$/;
+const SOLE_REFERENCE_PATTERN = /^\{(env|file):([^}]+)\}$/;
 
-export function substituteInObject<T>(obj: T, rootDir: string = process.cwd()): T {
-  if (typeof obj === 'string') {
-    const result = substituteVariables(obj, rootDir);
-    // When the entire string was a single {env:…} or {file:…} reference that
-    // resolved to nothing, return undefined so downstream ?? fallbacks work.
-    if (result === '' && SOLE_REFERENCE_PATTERN.test(obj)) {
-      return undefined as T;
+type UnsetEnvHandler = (path: PropertyKey[], name: string) => void;
+
+/** `onUnsetEnv` gets the path of each value that was a sole `{env:NAME}` reference to an unset or empty variable. */
+export function substituteInObject<T>(obj: T, rootDir: string = process.cwd(), onUnsetEnv?: UnsetEnvHandler): T {
+  return substituteAt(obj, rootDir, [], onUnsetEnv) as T;
+}
+
+function substituteAt(value: unknown, rootDir: string, path: PropertyKey[], onUnsetEnv?: UnsetEnvHandler): unknown {
+  if (typeof value === 'string') {
+    const result = substituteVariables(value, rootDir);
+    const sole = SOLE_REFERENCE_PATTERN.exec(value);
+    // A sole reference that resolved to nothing becomes undefined so downstream ?? fallbacks apply.
+    if (result === '' && sole) {
+      if (sole[1] === 'env') {
+        onUnsetEnv?.(path, sole[2]);
+      }
+      return undefined;
     }
-    return result as T;
+    return result;
   }
 
-  if (Array.isArray(obj)) {
-    return obj.map((item) => substituteInObject(item, rootDir)) as T;
+  if (Array.isArray(value)) {
+    return value.map((item, index) => substituteAt(item, rootDir, [...path, index], onUnsetEnv));
   }
 
-  if (obj && typeof obj === 'object') {
+  if (value && typeof value === 'object') {
     const result: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(obj)) {
-      result[key] = substituteInObject(value, rootDir);
+    for (const [key, item] of Object.entries(value)) {
+      result[key] = substituteAt(item, rootDir, [...path, key], onUnsetEnv);
     }
-    return result as T;
+    return result;
   }
 
-  return obj;
+  return value;
 }
 
 const AUTH_DIR = path.join(os.homedir(), '.config', 'releasekit');

@@ -11,6 +11,11 @@ export class InputParseError extends NotesError {
   ];
 }
 
+export class InputValidationError extends NotesError {
+  readonly code = 'INPUT_VALIDATION_ERROR';
+  readonly suggestions = ['Pass `releasekit version --json` output unchanged'];
+}
+
 export class TemplateError extends NotesError {
   readonly code = 'TEMPLATE_ERROR';
   readonly suggestions = [
@@ -29,17 +34,14 @@ export class LLMError extends NotesError {
     'Try with --no-llm to skip LLM processing',
   ];
 
-  /**
-   * Whether the underlying failure is transient and worth retrying (timeout / 429 / 5xx / network).
-   * `false` marks a non-retryable failure (4xx auth/validation) so `withRetry` fails fast instead of
-   * burning the whole backoff budget. `undefined` means "unclassified" — callers retry by default.
-   */
+  /** `undefined` means "unclassified" - callers retry by default. */
   readonly retryable?: boolean;
 
   constructor(message: string, options?: { retryable?: boolean; cause?: unknown }) {
     super(message);
-    // Chain the original provider/SDK error so its stack survives (the message only carries its text).
-    if (options?.cause !== undefined) this.cause = options.cause;
+    if (options?.cause !== undefined) {
+      this.cause = options.cause;
+    }
     this.retryable = options?.retryable;
   }
 }
@@ -67,6 +69,7 @@ export function getExitCode(error: NotesError): number {
     case 'CONFIG_ERROR':
       return EXIT_CODES.CONFIG_ERROR;
     case 'INPUT_PARSE_ERROR':
+    case 'INPUT_VALIDATION_ERROR':
       return EXIT_CODES.INPUT_ERROR;
     case 'TEMPLATE_ERROR':
       return EXIT_CODES.TEMPLATE_ERROR;

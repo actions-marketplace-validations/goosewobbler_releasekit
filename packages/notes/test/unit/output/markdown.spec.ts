@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Config, TemplateContext } from '../../../src/core/types.js';
+import type { TemplateContext } from '../../../src/core/types.js';
 
 vi.mock('@releasekit/core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@releasekit/core')>();
@@ -18,9 +18,7 @@ function makeContext(overrides: Partial<TemplateContext> = {}): TemplateContext 
   };
 }
 
-const minimalConfig: Config = {};
-
-describe('writeMarkdown: dry run', () => {
+describe('writeChangelog: dry run', () => {
   let info: ReturnType<typeof vi.fn>;
   let debug: ReturnType<typeof vi.fn>;
 
@@ -32,9 +30,9 @@ describe('writeMarkdown: dry run', () => {
   });
 
   it('should log content via info() during dry run', async () => {
-    const { writeMarkdown } = await import('../../../src/output/markdown.js');
+    const { renderMarkdown, writeChangelog } = await import('../../../src/output/markdown.js');
 
-    writeMarkdown('/tmp/CHANGELOG.md', [makeContext()], minimalConfig, true);
+    writeChangelog('/tmp/CHANGELOG.md', renderMarkdown([makeContext()]), true);
 
     expect(info).toHaveBeenCalled();
     const calls = info.mock.calls.map((c) => c[0] as string);
@@ -43,37 +41,23 @@ describe('writeMarkdown: dry run', () => {
   });
 
   it('should not call debug() for content during dry run', async () => {
-    const { writeMarkdown } = await import('../../../src/output/markdown.js');
+    const { renderMarkdown, writeChangelog } = await import('../../../src/output/markdown.js');
 
-    writeMarkdown('/tmp/CHANGELOG.md', [makeContext()], minimalConfig, true);
+    writeChangelog('/tmp/CHANGELOG.md', renderMarkdown([makeContext()]), true);
 
     expect(debug).not.toHaveBeenCalled();
   });
 
-  it('should label the preview using the output filename', async () => {
-    const { writeMarkdown } = await import('../../../src/output/markdown.js');
+  it('should name the output file in the preview', async () => {
+    const { renderMarkdown, writeChangelog } = await import('../../../src/output/markdown.js');
 
-    writeMarkdown('/tmp/CHANGELOG.md', [makeContext()], minimalConfig, true);
+    writeChangelog('/tmp/CHANGELOG.md', renderMarkdown([makeContext()]), true);
 
     const calls = info.mock.calls.map((c) => c[0] as string);
     const header = calls.find((msg) => msg.includes('DRY RUN'));
     expect(header).toMatch(/CHANGELOG\.md/);
   });
-
-  it('should use "Release notes" label for non-changelog output files', async () => {
-    const { writeMarkdown } = await import('../../../src/output/markdown.js');
-
-    writeMarkdown('/tmp/RELEASE_NOTES.md', [makeContext()], minimalConfig, true);
-
-    const calls = info.mock.calls.map((c) => c[0] as string);
-    const header = calls.find((msg) => msg.includes('DRY RUN'));
-    expect(header).toMatch(/Release notes/i);
-  });
 });
-
-// ---------------------------------------------------------------------------
-// formatVersion — leadIn rendering
-// ---------------------------------------------------------------------------
 
 describe('formatVersion: leadIn phrases', () => {
   it('should render bold leadIn prefix when present', async () => {
@@ -103,14 +87,14 @@ describe('formatVersion: leadIn phrases', () => {
     expect(result).not.toContain('**');
   });
 
-  it('should prefix BREAKING before leadIn when both are set', async () => {
+  it('should show the leadIn under Breaking without a BREAKING prefix', async () => {
     const { formatVersion } = await import('../../../src/output/markdown.js');
 
     const ctx = makeContext({
       enhanced: {
         categories: [
           {
-            name: 'Breaking',
+            name: 'Changed',
             entries: [{ type: 'changed', description: 'Removed old API', leadIn: 'API removal', breaking: true }],
           },
         ],
@@ -118,16 +102,12 @@ describe('formatVersion: leadIn phrases', () => {
     });
 
     const result = formatVersion(ctx);
-    expect(result).toContain('- **BREAKING** **API removal**: Removed old API');
+    expect(result).toContain('### Breaking\n\n- **API removal**: Removed old API');
   });
 });
 
-// ---------------------------------------------------------------------------
-// formatVersion — scope grouping
-// ---------------------------------------------------------------------------
-
-describe('formatVersion: scope grouping', () => {
-  it('should group multiple entries with the same scope under a bold scope header', async () => {
+describe('formatVersion: LLM categories', () => {
+  it('should list a category flat in commit order, each entry with its own scope', async () => {
     const { formatVersion } = await import('../../../src/output/markdown.js');
 
     const ctx = makeContext({
@@ -136,76 +116,27 @@ describe('formatVersion: scope grouping', () => {
           {
             name: 'New',
             entries: [
-              { type: 'added', description: 'Feature A', scope: 'api' },
-              { type: 'added', description: 'Feature B', scope: 'api' },
+              { type: 'added', description: 'Before', scope: 'cli' },
+              { type: 'added', description: 'API 1', scope: 'api' },
+              { type: 'added', description: 'Between' },
+              { type: 'added', description: 'API 2', scope: 'api' },
             ],
           },
         ],
       },
     });
 
-    const result = formatVersion(ctx);
-    expect(result).toContain('**api**:');
-    // Individual entries should NOT repeat the scope prefix
-    expect(result).not.toContain('**api**: Feature A');
-    expect(result).toContain('- Feature A');
-    expect(result).toContain('- Feature B');
-  });
+    expect(formatVersion(ctx)).toBe(`## [1.0.0] - 2026-01-01
 
-  it('should not create a scope group header for a single entry with that scope', async () => {
-    const { formatVersion } = await import('../../../src/output/markdown.js');
+### New
 
-    const ctx = makeContext({
-      enhanced: {
-        categories: [
-          {
-            name: 'Fixed',
-            entries: [
-              { type: 'fixed', description: 'Fix A', scope: 'core' },
-              { type: 'fixed', description: 'Fix B', scope: 'ui' },
-            ],
-          },
-        ],
-      },
-    });
-
-    const result = formatVersion(ctx);
-    // Group headers appear on their own line (not prefixed with '-')
-    expect(result).not.toMatch(/^\*\*core\*\*:/m);
-    expect(result).not.toMatch(/^\*\*ui\*\*:/m);
-    // Scope still appears inline in the entry
-    expect(result).toContain('**core**: Fix A');
-    expect(result).toContain('**ui**: Fix B');
-  });
-
-  it('should render ungrouped entries after scoped groups', async () => {
-    const { formatVersion } = await import('../../../src/output/markdown.js');
-
-    const ctx = makeContext({
-      enhanced: {
-        categories: [
-          {
-            name: 'New',
-            entries: [
-              { type: 'added', description: 'Scoped 1', scope: 'api' },
-              { type: 'added', description: 'Scoped 2', scope: 'api' },
-              { type: 'added', description: 'No scope' },
-            ],
-          },
-        ],
-      },
-    });
-
-    const result = formatVersion(ctx);
-    const apiPos = result.indexOf('**api**:');
-    const noScopePos = result.indexOf('- No scope');
-    expect(apiPos).toBeLessThan(noScopePos);
+- **cli**: Before
+- **api**: API 1
+- Between
+- **api**: API 2
+`);
   });
 });
-
-// ---------------------------------------------------------------------------
-// formatVersion — breaking changes re-routing
-// ---------------------------------------------------------------------------
 
 describe('formatVersion: breaking changes section', () => {
   it('should route breaking entries into the Breaking category', async () => {
@@ -230,7 +161,48 @@ describe('formatVersion: breaking changes section', () => {
     const changedPos = result.indexOf('### Changed');
     expect(breakingPos).toBeGreaterThanOrEqual(0);
     expect(breakingPos).toBeLessThan(changedPos);
-    expect(result).toContain('- **BREAKING** Breaking change');
+    expect(result).toContain('### Breaking\n\n- Breaking change');
+  });
+
+  it('should lead with a Breaking section without LLM categories', async () => {
+    const { formatVersion } = await import('../../../src/output/markdown.js');
+
+    const ctx = makeContext({
+      entries: [
+        { type: 'fixed', description: 'Patch serializer' },
+        { type: 'fixed', description: 'Reject the old preset', breaking: true },
+        { type: 'added', description: 'New flag' },
+      ],
+    });
+
+    expect(formatVersion(ctx)).toContain(
+      '### Breaking\n\n- Reject the old preset\n\n### Added\n\n- New flag\n\n### Fixed\n\n- Patch serializer\n',
+    );
+  });
+
+  it('should order sections in Keep a Changelog order without LLM categories, dependency bumps last', async () => {
+    const { formatVersion } = await import('../../../src/output/markdown.js');
+
+    const ctx = makeContext({
+      entries: [
+        { type: 'changed', description: 'Bump lodash', scope: 'deps' },
+        { type: 'fixed', description: 'A fix' },
+        { type: 'deprecated', description: 'A deprecation' },
+        { type: 'changed', description: 'A change' },
+        { type: 'added', description: 'A feature' },
+      ],
+    });
+
+    const headings = formatVersion(ctx)
+      .split('\n')
+      .filter((l) => l.startsWith('### '));
+    expect(headings).toEqual([
+      '### Added',
+      '### Changed',
+      '### Deprecated',
+      '### Fixed',
+      '### Dependencies & version bumps',
+    ]);
   });
 
   it('should not render a Breaking section when no entries have breaking: true', async () => {
@@ -275,41 +247,12 @@ describe('formatVersion: breaking changes section', () => {
       },
     });
 
-    // categoryOrder only lists New and Changed — Breaking is omitted but must still land first
+    // categoryOrder only lists New and Changed - Breaking is omitted but must still land first
     const result = formatVersion(ctx, { categoryOrder: ['New', 'Changed'] });
     const breakingPos = result.indexOf('### Breaking');
     const newPos = result.indexOf('### New');
     expect(breakingPos).toBeGreaterThanOrEqual(0);
     expect(breakingPos).toBeLessThan(newPos);
-  });
-
-  it('should merge breaking entries into an existing Breaking category returned by the LLM', async () => {
-    const { formatVersion } = await import('../../../src/output/markdown.js');
-
-    const ctx = makeContext({
-      enhanced: {
-        categories: [
-          { name: 'Breaking', entries: [{ type: 'removed', description: 'Already-breaking entry' }] },
-          {
-            name: 'Changed',
-            entries: [
-              { type: 'changed', description: 'Another breaking change', breaking: true },
-              { type: 'changed', description: 'Normal change' },
-            ],
-          },
-        ],
-      },
-    });
-
-    const result = formatVersion(ctx);
-    // Only one Breaking section
-    const firstBreaking = result.indexOf('### Breaking');
-    const secondBreaking = result.indexOf('### Breaking', firstBreaking + 1);
-    expect(firstBreaking).toBeGreaterThanOrEqual(0);
-    expect(secondBreaking).toBe(-1);
-    // Both entries present under it
-    expect(result).toContain('Already-breaking entry');
-    expect(result).toContain('Another breaking change');
   });
 
   it('should not render an empty source category after all entries are rerouted', async () => {
@@ -318,7 +261,7 @@ describe('formatVersion: breaking changes section', () => {
     const ctx = makeContext({
       enhanced: {
         categories: [
-          // All entries in this category are breaking — it should vanish after rerouting
+          // All entries in this category are breaking - it should vanish after rerouting
           { name: 'Removed', entries: [{ type: 'removed', description: 'Dropped endpoint', breaking: true }] },
           { name: 'New', entries: [{ type: 'added', description: 'Feature' }] },
         ],
@@ -333,7 +276,6 @@ describe('formatVersion: breaking changes section', () => {
   it('should preserve LLM category order when categoryOrder is absent', async () => {
     const { formatVersion } = await import('../../../src/output/markdown.js');
 
-    // Simulate a realistic LLM-returned category list with no categoryOrder configured
     const ctx = makeContext({
       enhanced: {
         categories: [
@@ -355,7 +297,6 @@ describe('formatVersion: breaking changes section', () => {
   it('should pin synthetic Breaking before all other categories when categoryOrder is absent', async () => {
     const { formatVersion } = await import('../../../src/output/markdown.js');
 
-    // Realistic LLM output: no Breaking category returned, breaking flag on one entry
     const ctx = makeContext({
       enhanced: {
         categories: [
@@ -384,10 +325,6 @@ describe('formatVersion: breaking changes section', () => {
     expect(result).toContain('Updated defaults');
   });
 });
-
-// ---------------------------------------------------------------------------
-// formatVersion — categoryOrder
-// ---------------------------------------------------------------------------
 
 describe('formatVersion: categoryOrder', () => {
   it('should sort categories according to provided order', async () => {
@@ -422,10 +359,6 @@ describe('formatVersion: categoryOrder', () => {
     expect(result.indexOf('### New')).toBeLessThan(result.indexOf('### Unknown'));
   });
 });
-
-// ---------------------------------------------------------------------------
-// formatVersion — migration links
-// ---------------------------------------------------------------------------
 
 describe('formatVersion: migration links', () => {
   it('should render explicit link items under ### Links by default', async () => {
@@ -566,10 +499,6 @@ describe('formatVersion: migration links', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// formatVersion — non-LLM path unchanged
-// ---------------------------------------------------------------------------
-
 describe('formatVersion: non-LLM path', () => {
   it('should use type-based grouping when no enhanced categories', async () => {
     const { formatVersion } = await import('../../../src/output/markdown.js');
@@ -586,10 +515,6 @@ describe('formatVersion: non-LLM path', () => {
     expect(result).toContain('### Fixed');
   });
 });
-
-// ---------------------------------------------------------------------------
-// formatVersion — issue refs + mention escaping
-// ---------------------------------------------------------------------------
 
 describe('formatVersion: issue refs', () => {
   const refsCtx = () =>
@@ -650,7 +575,7 @@ describe('formatVersion: mention escaping', () => {
     });
     for (const refs of ['link', 'escape', 'strip'] as const) {
       const result = formatVersion(ctx, { refs });
-      expect(result).toContain('- Support \\@wdio/native-cdp-bridge');
+      expect(result).toContain('- Support `@wdio/native-cdp-bridge`');
     }
   });
 
@@ -661,7 +586,7 @@ describe('formatVersion: mention escaping', () => {
         categories: [{ name: 'New', entries: [{ type: 'added', description: 'Thanks @octocat' }] }],
       },
     });
-    expect(formatVersion(ctx)).toContain('- Thanks \\@octocat');
+    expect(formatVersion(ctx)).toContain('- Thanks `@octocat`');
   });
 
   it('should neutralise a scoped-package mention in the bold scope prefix', async () => {
@@ -670,7 +595,7 @@ describe('formatVersion: mention escaping', () => {
       entries: [{ type: 'fixed', description: 'a fix', scope: '@wdio/native-cdp-bridge' }],
     });
     const result = formatVersion(ctx);
-    expect(result).toContain('- **\\@wdio/native-cdp-bridge**: a fix');
+    expect(result).toContain('- **`@wdio/native-cdp-bridge`**: a fix');
     expect(result).not.toContain('**@wdio/native-cdp-bridge**');
   });
 
@@ -679,26 +604,27 @@ describe('formatVersion: mention escaping', () => {
     const ctx = makeContext({
       entries: [{ type: 'added', description: 'a feature', leadIn: '@octocat' }],
     });
-    expect(formatVersion(ctx)).toContain('- **\\@octocat**: a feature');
-  });
-
-  it('should neutralise a scoped-package mention in the grouped scope header', async () => {
-    const { formatVersion } = await import('../../../src/output/markdown.js');
-    const ctx = makeContext({
-      entries: [
-        { type: 'fixed', description: 'fix one', scope: '@wdio/native-cdp-bridge' },
-        { type: 'fixed', description: 'fix two', scope: '@wdio/native-cdp-bridge' },
-      ],
-    });
-    const result = formatVersion(ctx);
-    expect(result).toContain('**\\@wdio/native-cdp-bridge**:');
-    expect(result).not.toContain('**@wdio/native-cdp-bridge**:');
+    expect(formatVersion(ctx)).toContain('- **`@octocat`**: a feature');
   });
 });
 
-// ---------------------------------------------------------------------------
-// formatVersion — first-release intro
-// ---------------------------------------------------------------------------
+describe('formatVersion: comment openers', () => {
+  it('should escape a comment opener in a description so the entries after it still render', async () => {
+    const { formatVersion } = await import('../../../src/output/markdown.js');
+    const ctx = makeContext({
+      entries: [
+        { type: 'fixed', description: 'handle <!-- in templates' },
+        { type: 'fixed', description: 'a later fix' },
+      ],
+    });
+
+    const result = formatVersion(ctx);
+
+    expect(result).toContain('- handle &lt;!-- in templates');
+    expect(result).not.toContain('<!--');
+    expect(result).toContain('- a later fix');
+  });
+});
 
 describe('formatVersion: first-release intro', () => {
   const firstReleaseCtx = (overrides = {}) =>
@@ -710,7 +636,6 @@ describe('formatVersion: first-release intro', () => {
     const result = formatVersion(firstReleaseCtx());
 
     expect(result).toContain('_First release of test-pkg._');
-    // Intro sits between the header and the sections.
     expect(result.indexOf('## 1.0.0')).toBeLessThan(result.indexOf('_First release of test-pkg._'));
     expect(result.indexOf('_First release of test-pkg._')).toBeLessThan(result.indexOf('### Added'));
   });
@@ -747,5 +672,131 @@ describe('formatVersion: first-release intro', () => {
     const result = formatVersion(firstReleaseCtx());
 
     expect(result).not.toContain('<!-- releasekit-notes');
+  });
+});
+
+describe('renderMarkdown: Markdown spacing', () => {
+  const HEADER = `# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+`;
+
+  it('should put one blank line around every heading and list and between releases', async () => {
+    const { renderMarkdown } = await import('../../../src/output/markdown.js');
+
+    const result = renderMarkdown([
+      makeContext({
+        version: '1.1.0',
+        previousVersion: '1.0.0',
+        compareUrl: 'https://github.com/acme/app/compare/v1.0.0...v1.1.0',
+        entries: [
+          { type: 'fixed', description: 'Patch serializer' },
+          { type: 'added', description: 'Drop the old flag', breaking: true },
+          { type: 'added', description: 'New flag' },
+          { type: 'added', description: 'Other flag' },
+        ],
+      }),
+      makeContext({ previousVersion: null, isFirstRelease: true }),
+    ]);
+
+    expect(result).toBe(`${HEADER}
+## [1.1.0] - 2026-01-01
+
+[Full Changelog](https://github.com/acme/app/compare/v1.0.0...v1.1.0)
+
+### Breaking
+
+- Drop the old flag
+
+### Added
+
+- New flag
+- Other flag
+
+### Fixed
+
+- Patch serializer
+
+## 1.0.0 - 2026-01-01
+
+_First release of test-pkg._
+
+### Added
+
+- New feature
+`);
+  });
+
+  it('should space LLM categories and the links section the same way', async () => {
+    const { renderMarkdown } = await import('../../../src/output/markdown.js');
+
+    const ctx = makeContext({
+      enhanced: {
+        summary: 'A faster parser.',
+        categories: [
+          {
+            name: 'New',
+            entries: [
+              { type: 'added', description: 'Stream input' },
+              { type: 'added', description: 'Batch writes', scope: 'api' },
+              { type: 'added', description: 'Retry hook', scope: 'api' },
+              { type: 'added', description: 'Watch mode', scope: 'cli' },
+              { type: 'added', description: 'Dark theme', scope: 'ui' },
+              { type: 'added', description: 'Compact view', scope: 'ui' },
+            ],
+          },
+          {
+            name: 'Changed',
+            entries: [
+              { type: 'changed', description: 'Faster start', scope: 'core' },
+              { type: 'changed', description: 'Smaller bundle', scope: 'core' },
+            ],
+          },
+          {
+            name: 'Fixed',
+            entries: [
+              { type: 'fixed', description: 'Leak on close' },
+              { type: 'fixed', description: 'Race on start', scope: 'core' },
+            ],
+          },
+        ],
+      },
+    });
+
+    const result = renderMarkdown([ctx], {
+      links: { items: [{ label: 'Migration guide', url: 'https://example.com/migrate' }] },
+    });
+
+    expect(result).toBe(`${HEADER}
+## [1.0.0] - 2026-01-01
+
+A faster parser.
+
+### New
+
+- Stream input
+- **api**: Batch writes
+- **api**: Retry hook
+- **cli**: Watch mode
+- **ui**: Dark theme
+- **ui**: Compact view
+
+### Changed
+
+- **core**: Faster start
+- **core**: Smaller bundle
+
+### Fixed
+
+- Leak on close
+- **core**: Race on start
+
+### Links
+
+- [Migration guide](https://example.com/migrate)
+`);
   });
 });

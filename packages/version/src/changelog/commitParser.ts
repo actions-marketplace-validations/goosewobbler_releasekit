@@ -1,78 +1,161 @@
-/**
- * Commit Parser
- *
- * Extracts changelog entries from git commit messages
- */
-
-import type { VersionChangelogEntry } from '@releasekit/core';
+import path from 'node:path';
+import type { Preset } from '@releasekit/config';
+import { startsWithVersion, type VersionChangelogEntry } from '@releasekit/core';
 import { createGitCli, type Git } from '@releasekit/git';
+import { type Commit, CommitParser } from 'conventional-commits-parser';
+import { createPreset, resolveReverts } from '../core/presets.js';
 import { log } from '../utils/logging.js';
 
 type ChangelogEntry = VersionChangelogEntry;
 
-// Regular expression to parse conventional commit messages
-const CONVENTIONAL_COMMIT_REGEX = /^(\w+)(?:\(([^)]+)\))?(!)?: (.+)(?:\n\n([\s\S]*))?/;
-// Regular expression to extract breaking change notes
-const BREAKING_CHANGE_REGEX = /BREAKING CHANGE: ([\s\S]+?)(?:\n\n|$)/;
-// Free-form (non-conventional) subjects that are pure version-sync / release bookkeeping and carry no
-// changelog signal — e.g. `Update version to 1.2.3`, `update package versions across multiple
-// packages` — leaked in as `Changed` entries. Only applied to the non-conventional fallback
-// branch, and narrow by construction (`version to <digit>` / `package versions`) so a real code
-// change like "update version handling in the parser" is never swallowed.
+// Non-conventional version-bump bookkeeping subjects (e.g. `Update version to 1.2.3`). Narrow by
+// construction so a real change like "update version handling in the parser" is never swallowed.
 const VERSION_BUMP_SUBJECT_REGEX = /^update (?:version to v?\d|package versions)\b/i;
+/** Reserved for release commits, which record a release rather than a change. */
+const RELEASE_COMMIT_PREFIX = 'chore: release ';
 
-/**
- * Extract changelog entries from Git commits (with commit hashes for tracking)
- */
 export interface CommitWithHash {
   hash: string;
   entry: ChangelogEntry;
 }
 
-export async function extractChangelogEntriesWithHash(
+export type ParsedCommit = Commit & { hash: string; message: string };
+
+/** A range's commits, newest first, parsed once for the bump, the changelog and the commit check. */
+export interface CommitRange {
+  revisionRange: string;
+  /** Every commit git listed, before reverts were resolved. */
+  count: number;
+  /** The commits left once reverts are resolved. */
+  commits: ParsedCommit[];
+  /** The `skip` commits git listed. */
+  skipped: string[];
+}
+
+/** `paths` are pathspecs, relative to `projectDir` or absolute. `skip` commits are left out. A git failure is thrown. */
+export async function readCommitRange(
   projectDir: string,
   revisionRange: string,
+  preset: Preset,
+  paths: string[] = ['.'],
+  { skip, git = createGitCli() }: { skip?: ReadonlySet<string>; git?: Git } = {},
+): Promise<CommitRange> {
+  const output = await git.log({
+    range: revisionRange,
+    format: '%H|||%B---COMMIT_DELIMITER---',
+    extraArgs: ['--no-merges'],
+    paths,
+    cwd: projectDir,
+  });
+  return { revisionRange, ...parseCommits(output, preset, skip) };
+}
+
+/** The commits that change `recordFile`: release bookkeeping, which no range counts. */
+export async function recordCommits(recordFile: string, cwd: string, git: Git = createGitCli()): Promise<Set<string>> {
+  const output = await git.log({
+    range: 'HEAD',
+    format: '%H',
+    extraArgs: ['--no-merges', '--full-history'],
+    paths: [recordFile],
+    cwd,
+  });
+  return new Set(output.split('\n').filter(Boolean));
+}
+
+/**
+ * The commits that change `recordFile` and other files too, other than release commits, by subject: a squash-merged
+ * PR that edited the record by hand, whose other changes no range counts.
+ */
+export async function recordCommitsWithChanges(
+  recordFile: string,
+  cwd: string,
   git: Git = createGitCli(),
-): Promise<CommitWithHash[]> {
-  try {
-    // `--format=` (tformat) vs the old `--pretty=format:` differ only by a trailing newline, which
-    // the delimiter split/trim below absorbs — the parsed result is identical. `--` `.` restricts to
-    // commits touching this directory.
-    const output = await git.log({
-      range: revisionRange,
-      format: '%H|||%B---COMMIT_DELIMITER---',
-      extraArgs: ['--no-merges'],
-      paths: ['.'],
-      cwd: projectDir,
-    });
-
-    const commits = output.split('---COMMIT_DELIMITER---').filter((commit) => commit.trim() !== '');
-
-    return commits
-      .map((commit) => {
-        const [hash, ...messageParts] = commit.split('|||');
-        const message = messageParts.join('|||').trim();
-        const entry = parseCommitMessage(message);
-        if (entry && hash) {
-          return { hash: hash.trim(), entry };
-        }
-        return null;
-      })
-      .filter((item): item is CommitWithHash => item !== null);
-  } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    log(`Error extracting commits with hash: ${errorMessage}`, 'error');
-    return [];
+): Promise<Map<string, string>> {
+  const output = await git.log({
+    range: 'HEAD',
+    format: '%x00%H|||%s',
+    extraArgs: ['--no-merges', '--full-history', '--full-diff', '--name-only'],
+    paths: [recordFile],
+    cwd,
+  });
+  const found = new Map<string, string>();
+  for (const block of output.split('\0').filter(Boolean)) {
+    const [header = '', ...files] = block.split('\n').filter(Boolean);
+    const [hash = '', subject = ''] = header.split('|||');
+    if (
+      !subject.startsWith(RELEASE_COMMIT_PREFIX) &&
+      files.some((file) => path.basename(file) !== path.basename(recordFile))
+    ) {
+      found.set(hash, subject);
+    }
   }
+  return found;
+}
+
+/**
+ * The range's merge commits whose subject (e.g. a PR title GitHub used as the merge message) calls for a bigger bump
+ * than the commits they merge into `paths`. Ranges skip merge commits, so that bump is lost.
+ */
+export async function uncountedMerges(
+  projectDir: string,
+  revisionRange: string,
+  preset: Preset,
+  paths: string[],
+  git: Git = createGitCli(),
+): Promise<Array<{ hash: string; subject: string }>> {
+  const merges = await git.log({
+    range: revisionRange,
+    format: '%H|||%P|||%s',
+    extraArgs: ['--merges', '--full-history'],
+    paths,
+    cwd: projectDir,
+  });
+  const uncounted: Array<{ hash: string; subject: string }> = [];
+  for (const line of merges.split('\n').filter(Boolean)) {
+    const [hash, parents, subject] = line.split('|||');
+    const [first, ...merged] = parents.split(' ');
+    const mergeRank = bumpRank(preset, [parserFor(preset).parse(subject)]);
+    if (mergeRank === 0 || merged.length === 0) {
+      continue;
+    }
+    const branches = await Promise.all(
+      merged.map((parent) =>
+        git.log({
+          range: `${first}..${parent}`,
+          format: '%H|||%B---COMMIT_DELIMITER---',
+          extraArgs: ['--no-merges'],
+          paths,
+          cwd: projectDir,
+        }),
+      ),
+    );
+    const commits = branches.flatMap((branch) => parseCommits(branch, preset).commits);
+    if (commits.length > 0 && bumpRank(preset, commits) < mergeRank) {
+      uncounted.push({ hash, subject });
+    }
+  }
+  return uncounted;
+}
+
+const BUMP_RANKS = { patch: 1, minor: 2, major: 3 } as const;
+
+function bumpRank(preset: Preset, commits: Commit[]): number {
+  const bump = createPreset(preset).recommendBump(commits);
+  return bump ? BUMP_RANKS[bump] : 0;
+}
+
+export function changelogEntriesOf(commits: ParsedCommit[]): ChangelogEntry[] {
+  return commits.flatMap((commit) => toChangelogEntry(commit.message, commit) ?? []);
 }
 
 export async function extractAllChangelogEntriesWithHash(
   projectDir: string,
   revisionRange: string,
+  preset: Preset,
   git: Git = createGitCli(),
 ): Promise<CommitWithHash[]> {
   try {
-    // No path filter — repo-wide history (used to classify repo-level vs package commits).
+    // No path filter - repo-wide history (used to classify repo-level vs package commits).
     const output = await git.log({
       range: revisionRange,
       format: '%H|||%B---COMMIT_DELIMITER---',
@@ -80,19 +163,7 @@ export async function extractAllChangelogEntriesWithHash(
       cwd: projectDir,
     });
 
-    const commits = output.split('---COMMIT_DELIMITER---').filter((commit) => commit.trim() !== '');
-
-    return commits
-      .map((commit) => {
-        const [hash, ...messageParts] = commit.split('|||');
-        const message = messageParts.join('|||').trim();
-        const entry = parseCommitMessage(message);
-        if (entry && hash) {
-          return { hash: hash.trim(), entry };
-        }
-        return null;
-      })
-      .filter((item): item is CommitWithHash => item !== null);
+    return parseLog(output, preset);
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     log(`Error extracting all commits with hash: ${errorMessage}`, 'error');
@@ -100,151 +171,77 @@ export async function extractAllChangelogEntriesWithHash(
   }
 }
 
-/**
- * Check if a commit touches any of the given package directories (excluding shared packages)
- * @param projectDir Root directory to run git commands from
- * @param commitHash The commit hash to check
- * @param packageDirs Array of package directory paths (relative to projectDir)
- * @param sharedPackageDirs Array of shared package directory paths that should be treated as repo-level (e.g., ['packages/config', 'packages/core'])
- * @returns true if the commit touches any non-shared package directory
- */
-export async function commitTouchesAnyPackage(
+async function hashesTouching(
+  git: Git,
   projectDir: string,
-  commitHash: string,
-  packageDirs: string[],
-  sharedPackageDirs: string[] = [],
-  git: Git = createGitCli(),
-): Promise<boolean> {
-  try {
-    // Get the list of files changed in this commit (already trimmed/split, empties dropped).
-    const changedFiles = await git.diffTreeNames(commitHash, projectDir);
-
-    if (changedFiles.length === 0) {
-      return false;
-    }
-
-    // Check if any changed file is within any non-shared package directory
-    return changedFiles.some((file) => {
-      return packageDirs.some((pkgDir) => {
-        // Skip if this is a shared package
-        if (sharedPackageDirs.some((sharedDir) => pkgDir.includes(sharedDir))) {
-          return false;
-        }
-        // Normalize paths for comparison
-        const normalizedFile = file.replace(/\\/g, '/');
-        const normalizedPkgDir = pkgDir.replace(/\\/g, '/').replace(/^\.\//, '');
-        return normalizedFile.startsWith(normalizedPkgDir);
-      });
-    });
-  } catch (error) {
-    log(
-      `Error checking if commit ${commitHash} touches packages: ${error instanceof Error ? error.message : String(error)}`,
-      'debug',
-    );
-    return false;
+  revisionRange: string,
+  paths: string[],
+): Promise<Set<string>> {
+  if (paths.length === 0) {
+    return new Set();
   }
+  const output = await git.log({
+    range: revisionRange,
+    format: '%H',
+    // Without `--full-history`, history simplification hides a side branch whose merge leaves the paths unchanged.
+    extraArgs: ['--no-merges', '--full-history'],
+    paths,
+    cwd: projectDir,
+  });
+  return new Set(output.split('\n').map((line) => line.trim()));
 }
 
 /**
- * Extract repo-level changelog entries that don't touch any non-shared package directory
- * @param projectDir Directory to run git commands from
- * @param revisionRange Git revision range
- * @param packageDirs Array of package directory paths (relative to projectDir)
- * @param sharedPackageDirs Array of shared package directory paths that should be treated as repo-level
- * @returns Array of repo-level changelog entries
+ * Entries from commits that change nothing under `packageDirs`, the pathspecs every non-shared package owns. An entry
+ * whose commit changes something under `sharedPackageDirs` is marked `sharedPackage`.
  */
 export async function extractRepoLevelChangelogEntries(
   projectDir: string,
   revisionRange: string,
+  preset: Preset,
   packageDirs: string[],
-  sharedPackageDirs: string[] = [],
-  git: Git = createGitCli(),
+  sharedPackageDirs: string[],
+  {
+    skip = new Set(),
+    onSkipped,
+    git = createGitCli(),
+  }: { skip?: ReadonlySet<string>; onSkipped?: (hashes: string[]) => Promise<void>; git?: Git } = {},
 ): Promise<ChangelogEntry[]> {
   try {
-    // Get all commits with hashes
-    const allCommits = await extractAllChangelogEntriesWithHash(projectDir, revisionRange, git);
-
-    // Filter to only commits that don't touch any non-shared package directory. The touches-package
-    // check is async (diff-tree per commit), so resolve them all first, then filter synchronously to
-    // preserve order.
-    const touches = await Promise.all(
-      allCommits.map((commit) => commitTouchesAnyPackage(projectDir, commit.hash, packageDirs, sharedPackageDirs, git)),
-    );
-    const repoLevelCommits = allCommits.filter((_commit, i) => !touches[i]);
+    const allCommits = await extractAllChangelogEntriesWithHash(projectDir, revisionRange, preset, git);
+    const packageHashes = await hashesTouching(git, projectDir, revisionRange, packageDirs);
+    const outsidePackages = allCommits.filter((commit) => !packageHashes.has(commit.hash));
+    await onSkipped?.(outsidePackages.filter((commit) => skip.has(commit.hash)).map((commit) => commit.hash));
+    const repoLevelCommits = outsidePackages.filter((commit) => !skip.has(commit.hash));
 
     if (repoLevelCommits.length > 0) {
-      log(
-        `Found ${repoLevelCommits.length} repo-level commit(s) (including shared packages: ${sharedPackageDirs.join(', ')})`,
-        'debug',
-      );
+      log(`Found ${repoLevelCommits.length} repo-level commit(s)`, 'debug');
     }
 
-    return repoLevelCommits.map((c) => c.entry);
+    const sharedHashes = await hashesTouching(git, projectDir, revisionRange, sharedPackageDirs);
+    return repoLevelCommits.map((c) => (sharedHashes.has(c.hash) ? { ...c.entry, sharedPackage: true } : c.entry));
   } catch (error) {
     log(`Error extracting repo-level commits: ${error instanceof Error ? error.message : String(error)}`, 'warning');
     return [];
   }
 }
 
-/**
- * Extract changelog entries from Git commits
- * @param projectDir Directory to run git commands from
- * @param revisionRange Git revision range (e.g., "v1.0.0..v1.1.0" or tag name)
- * @returns Array of changelog entries
- */
-export function extractChangelogEntriesFromCommits(
+/** As {@link readCommitRange}, but a git failure is logged and gives no entries. */
+export async function extractChangelogEntriesFromCommits(
   projectDir: string,
   revisionRange: string,
-  git: Git = createGitCli(),
-): Promise<ChangelogEntry[]> {
-  return extractCommitsFromGitLog(projectDir, revisionRange, true, git);
-}
-
-/**
- * Extract ALL changelog entries from Git commits (including repo-level commits that don't affect any package)
- * @param projectDir Directory to run git commands from
- * @param revisionRange Git revision range (e.g., "v1.0.0..v1.1.0" or tag name)
- * @returns Array of changelog entries (including global commits not tied to any package)
- */
-export function extractAllChangelogEntries(
-  projectDir: string,
-  revisionRange: string,
-  git: Git = createGitCli(),
-): Promise<ChangelogEntry[]> {
-  return extractCommitsFromGitLog(projectDir, revisionRange, false, git);
-}
-
-async function extractCommitsFromGitLog(
-  projectDir: string,
-  revisionRange: string,
-  filterToPath: boolean,
+  preset: Preset,
+  paths: string[] = ['.'],
   git: Git = createGitCli(),
 ): Promise<ChangelogEntry[]> {
   try {
-    const output = await git.log({
-      range: revisionRange,
-      format: '%B---COMMIT_DELIMITER---',
-      extraArgs: ['--no-merges'],
-      paths: filterToPath ? ['.'] : undefined,
-      cwd: projectDir,
-    });
-
-    // Split by commit delimiter and remove empty commits
-    const commits = output.split('---COMMIT_DELIMITER---').filter((commit) => commit.trim() !== '');
-
-    // Parse each commit and convert to changelog entries
-    return commits
-      .map((commit) => parseCommitMessage(commit))
-      .filter((entry): entry is ChangelogEntry => entry !== null);
+    return changelogEntriesOf((await readCommitRange(projectDir, revisionRange, preset, paths, { git })).commits);
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
 
-    // Provide more helpful error messages for common git issues
     if (errorMessage.includes('ambiguous argument') && errorMessage.includes('unknown revision')) {
-      // This is likely a tag that doesn't exist
       const tagName = revisionRange.split('..')[0] || revisionRange;
 
-      // Check if it might be a package-specific tag format issue
       if (tagName.startsWith('v') && !tagName.includes('@')) {
         log(
           `Error: Tag "${tagName}" not found. If you're using package-specific tags (like "package-name@v1.0.0"), you may need to configure "tagTemplate" in your releasekit.config.json to use: \${packageName}@\${prefix}\${version}`,
@@ -264,68 +261,91 @@ async function extractCommitsFromGitLog(
   }
 }
 
-/**
- * Parse a commit message into a changelog entry
- */
-function parseCommitMessage(message: string): ChangelogEntry | null {
-  // Trim whitespace from the message to handle leading/trailing newlines
-  const trimmedMessage = message.trim();
+const parsers = new Map<Preset, CommitParser>();
 
-  // Try to parse as conventional commit
-  const match = trimmedMessage.match(CONVENTIONAL_COMMIT_REGEX);
+function parserFor(preset: Preset): CommitParser {
+  let parser = parsers.get(preset);
+  if (!parser) {
+    parser = new CommitParser(createPreset(preset).parser);
+    parsers.set(preset, parser);
+  }
+  return parser;
+}
 
-  if (match) {
-    const [, type, scope, breakingMark, subject, body = ''] = match;
+/** Parses `%H|||%B` log output, newest first, resolving reverts in the range. */
+function parseCommits(
+  output: string,
+  preset: Preset,
+  skip: ReadonlySet<string> = new Set(),
+): Omit<CommitRange, 'revisionRange'> {
+  const skipped: string[] = [];
+  const commits = output.split('---COMMIT_DELIMITER---').flatMap((raw) => {
+    const [hash, ...messageParts] = raw.split('|||');
+    const message = messageParts.join('|||').trim();
+    if (message && skip.has(hash.trim())) {
+      skipped.push(hash.trim());
+    }
+    if (!message || skip.has(hash.trim())) {
+      return [];
+    }
+    return [Object.assign(parserFor(preset).parse(message), { hash: hash.trim(), message })];
+  });
+  return { count: commits.length, commits: resolveReverts(commits, parserFor(preset)), skipped };
+}
 
-    // Detect breaking changes from the ! marker or BREAKING CHANGE: in body
-    const breakingFromMark = breakingMark === '!';
-    const breakingChangeMatch = body.match(BREAKING_CHANGE_REGEX);
-    const hasBreakingChange = breakingFromMark || breakingChangeMatch !== null;
+function parseLog(output: string, preset: Preset): CommitWithHash[] {
+  return parseCommits(output, preset).commits.flatMap((commit) => {
+    const entry = toChangelogEntry(commit.message, commit);
+    return entry ? [{ hash: commit.hash, entry }] : [];
+  });
+}
 
-    // Map conventional commit type to changelog type
+function toChangelogEntry(trimmedMessage: string, commit: ParsedCommit): ChangelogEntry | null {
+  const id = commit.hash.slice(0, 12);
+  if (trimmedMessage.startsWith(RELEASE_COMMIT_PREFIX)) {
+    return null;
+  }
+
+  const { type, scope, subject } = commit;
+
+  if (type) {
+    const body = trimmedMessage.split('\n').slice(1).join('\n');
     const changelogType = mapCommitTypeToChangelogType(type);
 
-    // GitHub appends `(#N)` to the squash-merge subject — that's the PR. Pull it off the subject so it
-    // renders as a labelled PR ref instead of a bare inline autolink GitHub expands into a rich card,
-    // and record the number so the changelog can tell PR from closed issue.
+    // GitHub appends `(#N)` to squash-merge subjects. Pull it off so it renders as a labelled PR ref rather
+    // than an autolink GitHub expands into a rich card, and so the changelog can tell PR from closed issue.
     const subjectRaw = subject ?? '';
     const prMatch = subjectRaw.match(/\s*\(#(\d+)\)\s*$/);
     const prNumber = prMatch ? `#${prMatch[1]}` : undefined;
     const subjectText = prMatch ? subjectRaw.slice(0, prMatch.index).trimEnd() : subjectRaw;
 
     // eslint-disable-next-line local/no-bare-issue-refs -- the "Fixes" footer example on the next line is a format sample, not a citation
-    // Extract issue IDs from footer (assuming format like "Fixes #123"). issueIds is the full flat
-    // list: the PR (when present) plus the closed issues, so a consumer that ignores prNumber still
-    // shows every ref.
+    // issueIds (from footers like "Fixes #123") also includes the PR, so a consumer that ignores
+    // prNumber still shows every ref.
     const bodyIssueIds = extractIssueIds(body);
     const issueIds = prNumber ? [prNumber, ...bodyIssueIds] : bodyIssueIds;
 
-    // Format description, adding BREAKING prefix if needed
-    let description = subjectText;
-    if (hasBreakingChange) {
-      description = `**BREAKING** ${description}`;
-    }
-
     return {
+      id,
       type: changelogType,
-      description,
+      description: subjectText,
       scope: scope || undefined,
       issueIds: issueIds.length > 0 ? issueIds : undefined,
       prNumber,
-      originalType: type, // Store original type for custom formatting
+      // Every note keyword is a breaking one, and the parser adds a note for a `!` header.
+      ...(commit.notes.length > 0 && { breaking: true }),
+      originalType: type,
     };
   }
 
-  // Non-conventional commit - try to extract basic information
-  // Only include if it seems meaningful (not a merge, a bare version tag, or a version-sync /
-  // release-bump bookkeeping subject).
   if (
     !trimmedMessage.startsWith('Merge') &&
-    !trimmedMessage.match(/^v?\d+\.\d+\.\d+/) &&
+    !startsWithVersion(trimmedMessage) &&
     !VERSION_BUMP_SUBJECT_REGEX.test(trimmedMessage)
   ) {
     const firstLine = trimmedMessage.split('\n')[0].trim();
     return {
+      id,
       type: 'changed',
       description: firstLine,
     };
@@ -334,9 +354,6 @@ function parseCommitMessage(message: string): ChangelogEntry | null {
   return null;
 }
 
-/**
- * Map conventional commit type to changelog entry type
- */
 function mapCommitTypeToChangelogType(type: string): ChangelogEntry['type'] {
   switch (type) {
     case 'feat':
@@ -353,30 +370,50 @@ function mapCommitTypeToChangelogType(type: string): ChangelogEntry['type'] {
     case 'revert':
       return 'removed';
     case 'chore':
-      // Special case - depend on commit message
       return 'changed';
     case 'test':
-      // Surfaced as "Changed", not dropped: ReleaseKit lists every merged change (low-signal ones are
-      // demoted, not hidden). Excluding test alone undercounted the standing-PR preview.
+      // Not dropped: every merged change is listed (low-signal ones are demoted, not hidden).
       return 'changed';
     default:
-      // For unknown types, put in 'changed'
       return 'changed';
   }
 }
 
-/**
- * Extract issue IDs from commit message body
- */
-function extractIssueIds(body: string): string[] {
-  const issueRegex = /(?:fix|fixes|close|closes|resolve|resolves)\s+#(\d+)/gi;
-  const issueIds: string[] = [];
+/** Drops fenced blocks and inline code spans, where a closing keyword is quoted rather than meant. */
+function stripCode(body: string): string {
+  let fence: string | undefined;
+  return (
+    body
+      .split('\n')
+      .filter((line) => {
+        if (fence) {
+          const close = line.match(/^ {0,3}(`{3,}|~{3,})\s*$/)?.[1];
+          if (close?.[0] === fence[0] && close.length >= fence.length) {
+            fence = undefined;
+          }
+          return false;
+        }
+        // Backticks later on the line make it an inline span, not a fence.
+        fence = line.match(/^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/)?.[1];
+        return !fence;
+      })
+      .join('\n')
+      // Single-line, so a stray backtick can't swallow refs on later lines. `|` is a non-word character: it keeps
+      // "closes `x` #3" from matching and the \b before a keyword that follows a span.
+      .replace(/`[^`\n]*`/g, '|')
+  );
+}
 
-  // Rewrite to avoid assignment in expression
-  let match: RegExpExecArray | null = issueRegex.exec(body);
+function extractIssueIds(body: string): string[] {
+  // GitHub's closing keywords. Not the parser's references: its action covers every ref after the keyword on the line.
+  const issueRegex = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#(\d+)/gi;
+  const issueIds: string[] = [];
+  const prose = stripCode(body);
+
+  let match: RegExpExecArray | null = issueRegex.exec(prose);
   while (match !== null) {
     issueIds.push(`#${match[1]}`);
-    match = issueRegex.exec(body);
+    match = issueRegex.exec(prose);
   }
 
   return issueIds;

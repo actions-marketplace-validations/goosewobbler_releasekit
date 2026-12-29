@@ -44,9 +44,9 @@ const config: Config = {
 
 const enhancedPayload = JSON.stringify({
   entries: [
-    { description: 'ENHANCED one', category: 'New', scope: null, breaking: null, leadIn: null },
-    { description: 'ENHANCED two', category: 'Fixed', scope: null, breaking: null, leadIn: null },
-    { description: 'ENHANCED three', category: 'Changed', scope: null, breaking: null, leadIn: null },
+    { index: 0, description: 'ENHANCED one', category: 'New', scope: null, leadIn: null },
+    { index: 1, description: 'ENHANCED two', category: 'Fixed', scope: null, leadIn: null },
+    { index: 2, description: 'ENHANCED three', category: 'Changed', scope: null, leadIn: null },
   ],
 });
 
@@ -57,17 +57,16 @@ describe('Pipeline: per-task soft-fail', () => {
 
   it('should keep enhance+categorize output when a later summarize task fails', async () => {
     createMock.mockImplementation((params: { response_format?: unknown }) => {
-      // enhance+categorize uses the structured-output (response_format) path; summarize is plain text.
+      // enhance & categorize uses the structured-output (response_format) path; summarize is plain text.
       if (params.response_format) {
-        return Promise.resolve({ choices: [{ message: { content: enhancedPayload } }] });
+        return Promise.resolve([{ choices: [{ delta: { content: enhancedPayload }, finish_reason: 'stop' }] }]);
       }
       return Promise.reject(Object.assign(new Error('summarize boom'), { status: 400 }));
     });
 
     const result = await runPipeline(input, config, false);
 
-    // Old behavior discarded the whole enhancement on a late failure and re-rendered the raw entries.
-    const notes = result.packageNotes['my-lib'] ?? '';
+    const notes = result.releaseNotes?.['my-lib'] ?? '';
     expect(notes).toContain('ENHANCED');
     expect(notes).not.toContain('raw one');
   });

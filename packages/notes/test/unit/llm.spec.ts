@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import type { ChangelogEntry, CompleteOptions } from '../../src/core/types.js';
-import { LLMError } from '../../src/errors/index.js';
 import type { CompleteResult, LLMMessage } from '../../src/llm/messages.js';
 import type { LLMProvider } from '../../src/llm/provider.js';
 import { categorizeEntries } from '../../src/llm/tasks/categorize.js';
@@ -8,10 +7,6 @@ import { enhanceEntries, enhanceEntry } from '../../src/llm/tasks/enhance.js';
 import { enhanceAndCategorize } from '../../src/llm/tasks/enhance-and-categorize.js';
 import { generateReleaseNotes } from '../../src/llm/tasks/release-notes.js';
 import { summarizeEntries } from '../../src/llm/tasks/summarize.js';
-
-// ---------------------------------------------------------------------------
-// Mock provider
-// ---------------------------------------------------------------------------
 
 function makeMockProvider(
   response: string | ((messages: LLMMessage[]) => string),
@@ -43,7 +38,9 @@ function makeFailingProvider(after = 0): LLMProvider {
     capabilities: { systemRole: true, structuredOutputs: false, toolUse: false },
     async complete(): Promise<CompleteResult> {
       calls++;
-      if (calls > after) throw new Error('provider error');
+      if (calls > after) {
+        throw new Error('provider error');
+      }
       return { content: 'ok' };
     },
   };
@@ -57,15 +54,13 @@ const sampleEntries: ChangelogEntry[] = [
 
 const llmContext = { packageName: 'my-lib', version: '2.0.0', previousVersion: '1.0.0' };
 
-// ---------------------------------------------------------------------------
-// enhanceEntry
-// ---------------------------------------------------------------------------
-
 describe('enhanceEntry()', () => {
   it('should return the provider response as the new description', async () => {
     const provider = makeMockProvider('Add real-time streaming to the API');
     const entry = sampleEntries[0];
-    if (!entry) throw new Error('No sample entry');
+    if (!entry) {
+      throw new Error('No sample entry');
+    }
     const result = await enhanceEntry(provider, entry, llmContext);
     expect(result).toBe('Add real-time streaming to the API');
   });
@@ -73,7 +68,9 @@ describe('enhanceEntry()', () => {
   it('should trim whitespace from the response', async () => {
     const provider = makeMockProvider('  trimmed  ');
     const entry = sampleEntries[0];
-    if (!entry) throw new Error('No sample entry');
+    if (!entry) {
+      throw new Error('No sample entry');
+    }
     const result = await enhanceEntry(provider, entry, llmContext);
     expect(result).toBe('trimmed');
   });
@@ -81,15 +78,54 @@ describe('enhanceEntry()', () => {
   it('should call the provider exactly once', async () => {
     const provider = makeMockProvider('response');
     const entry = sampleEntries[0];
-    if (!entry) throw new Error('No sample entry');
+    if (!entry) {
+      throw new Error('No sample entry');
+    }
     await enhanceEntry(provider, entry, llmContext);
     expect(provider.callCount).toBe(1);
   });
 });
 
-// ---------------------------------------------------------------------------
-// enhanceEntries
-// ---------------------------------------------------------------------------
+describe('enhanceEntry() output shape', () => {
+  const entry: ChangelogEntry = {
+    type: 'added',
+    description: 'capture console',
+    scope: 'electrobun,native-utils',
+    breaking: true,
+  };
+
+  it.each([
+    '**electrobun,native-utils**: Console capture is opt-in',
+    '**electrobun, native-utils (breaking):** Console capture is opt-in',
+    '**electrobun,native-utils** (breaking change): Console capture is opt-in',
+    '- electrobun,native-utils: Console capture is opt-in',
+    'electrobun,native-utils!: Console capture is opt-in',
+    '**Breaking:** Console capture is opt-in',
+    '**electrobun,native-utils**: **Breaking:** Console capture is opt-in',
+  ])('should drop the label the model echoed in %j', async (content) => {
+    expect(await enhanceEntry(makeMockProvider(content), entry, llmContext)).toBe('Console capture is opt-in');
+  });
+
+  it.each([
+    ["a word that isn't the entry's label", {}, 'Linux: console capture is opt-in'],
+    ['an identifier that starts with the scope', { scope: 'node' }, 'node:fs imports now resolve'],
+    ['a bold phrase that starts with the scope', { scope: 'api' }, '**api: retries** now back off'],
+    ["a breaking marker the entry isn't flagged with", { breaking: false }, '**Breaking:** the callback is gone'],
+  ])('should keep %s', async (_, fields, content) => {
+    expect(await enhanceEntry(makeMockProvider(content), { ...entry, ...fields }, llmContext)).toBe(content);
+  });
+
+  it('should fold several paragraphs into one line', async () => {
+    const provider = makeMockProvider('Console capture is opt-in.\n\nMigration: set `capture`.\n');
+    expect(await enhanceEntry(provider, entry, llmContext)).toBe(
+      'Console capture is opt-in. Migration: set `capture`.',
+    );
+  });
+
+  it('should keep the original description when only a label comes back', async () => {
+    expect(await enhanceEntry(makeMockProvider('**Breaking:**'), entry, llmContext)).toBe('capture console');
+  });
+});
 
 describe('enhanceEntries()', () => {
   it('should enhance all entries', async () => {
@@ -136,7 +172,9 @@ describe('enhanceEntries()', () => {
       capabilities: { systemRole: true, structuredOutputs: false, toolUse: false },
       async complete(): Promise<CompleteResult> {
         calls++;
-        if (calls === 2) throw new Error('second entry fails');
+        if (calls === 2) {
+          throw new Error('second entry fails');
+        }
         return { content: 'ok' };
       },
     };
@@ -144,14 +182,10 @@ describe('enhanceEntries()', () => {
     const result = await enhanceEntries(provider, sampleEntries, llmContext);
     expect(result).toHaveLength(3);
     expect(result[0]?.description).toBe('ok');
-    expect(result[1]?.description).toBe('Fix null pointer in parser'); // original preserved
+    expect(result[1]?.description).toBe('Fix null pointer in parser');
     expect(result[2]?.description).toBe('ok');
   });
 });
-
-// ---------------------------------------------------------------------------
-// summarizeEntries
-// ---------------------------------------------------------------------------
 
 describe('summarizeEntries()', () => {
   it('should return the provider response as the summary', async () => {
@@ -167,17 +201,13 @@ describe('summarizeEntries()', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// categorizeEntries
-// ---------------------------------------------------------------------------
-
 describe('categorizeEntries()', () => {
   it('should parse valid JSON response into categories', async () => {
     const jsonResponse = JSON.stringify({
       entries: [
-        { category: 'New Features', scope: null },
-        { category: 'Bug Fixes', scope: null },
-        { category: 'Bug Fixes', scope: null },
+        { index: 0, category: 'New Features', scope: null },
+        { index: 1, category: 'Bug Fixes', scope: null },
+        { index: 2, category: 'Bug Fixes', scope: null },
       ],
     });
     const provider = makeMockProvider(jsonResponse);
@@ -207,14 +237,13 @@ describe('categorizeEntries()', () => {
     const provider = makeMockProvider(
       JSON.stringify({
         entries: [
-          { category: 'General', scope: null },
-          { category: 'General', scope: null },
+          { index: 0, category: 'General', scope: null },
+          { index: 1, category: 'General', scope: null },
         ],
       }),
     );
     const result = await categorizeEntries(provider, entriesWithScopes, llmContext);
 
-    // Scopes should be cleared since LLM didn't assign new ones
     expect(result[0]?.entries[0]?.scope).toBeUndefined();
     expect(result[0]?.entries[1]?.scope).toBeUndefined();
   });
@@ -233,8 +262,8 @@ describe('categorizeEntries()', () => {
         callCount++;
         const content = JSON.stringify({
           entries: [
-            { category: 'Developer', scope: 'CI' },
-            { category: 'Developer', scope: 'InvalidScope' },
+            { index: 0, category: 'Developer', scope: 'CI' },
+            { index: 1, category: 'Developer', scope: 'InvalidScope' },
           ],
         });
         return { content, structured: JSON.parse(content) };
@@ -249,19 +278,14 @@ describe('categorizeEntries()', () => {
 
     const dev = result.find((c) => c.category === 'Developer');
     expect(dev?.entries[0]?.scope).toBe('CI');
-    // 'InvalidScope' is dropped per the default invalidScopeAction: 'remove'.
     expect(dev?.entries[1]?.scope).toBeUndefined();
-    // Only one LLM call — scope mismatches are resolved by the configured action, not retried.
     expect(callCount).toBe(1);
   });
 
   it('should strip all scopes when scope mode is none', async () => {
     const entries: ChangelogEntry[] = [{ type: 'added', description: 'Update CI' }];
 
-    // With mode: none, even valid scope causes a validation error; corrective retry
-    // will eventually exhaust since no valid scope exists in empty allowed list.
-    // To test the clean path: use a provider that returns null scope.
-    const provider = makeMockProvider(JSON.stringify({ entries: [{ category: 'Developer', scope: null }] }));
+    const provider = makeMockProvider(JSON.stringify({ entries: [{ index: 0, category: 'Developer', scope: null }] }));
 
     const result = await categorizeEntries(provider, entries, {
       ...llmContext,
@@ -279,7 +303,7 @@ describe('categorizeEntries()', () => {
       capabilities: { systemRole: true, structuredOutputs: false, toolUse: false },
       async complete(messages: LLMMessage[]): Promise<CompleteResult> {
         capturedMessages = messages;
-        const content = JSON.stringify({ entries: [{ category: 'General', scope: null }] });
+        const content = JSON.stringify({ entries: [{ index: 0, category: 'General', scope: null }] });
         return { content, structured: JSON.parse(content) };
       },
     };
@@ -301,8 +325,8 @@ describe('categorizeEntries()', () => {
     const provider = makeMockProvider(
       JSON.stringify({
         entries: [
-          { category: 'Developer', scope: 'Dependencies' },
-          { category: 'Fixed', scope: null },
+          { index: 0, category: 'Developer', scope: 'Dependencies' },
+          { index: 1, category: 'Fixed', scope: null },
         ],
       }),
     );
@@ -327,7 +351,7 @@ describe('categorizeEntries()', () => {
     const result = await categorizeEntries(provider, sampleEntries, llmContext);
     expect(result).toHaveLength(1);
     expect(result[0]?.category).toBe('General');
-    // Scopes are stripped in the fallback path — they were never LLM-validated.
+    // Scopes are stripped in the fallback path - they were never LLM-validated.
     expect(result[0]?.entries[0]?.scope).toBeUndefined();
     expect(result[0]?.entries[0]?.description).toBe('Add streaming support');
   });
@@ -339,7 +363,7 @@ describe('categorizeEntries()', () => {
       capabilities: { systemRole: true, structuredOutputs: false, toolUse: false },
       async complete(messages: LLMMessage[]): Promise<CompleteResult> {
         capturedMessages = messages;
-        const content = JSON.stringify({ entries: [{ category: 'New Features', scope: null }] });
+        const content = JSON.stringify({ entries: [{ index: 0, category: 'New Features', scope: null }] });
         return { content };
       },
     };
@@ -355,27 +379,23 @@ describe('categorizeEntries()', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// enhanceAndCategorize (combined single-call)
-// ---------------------------------------------------------------------------
-
 describe('enhanceAndCategorize()', () => {
   it('should parse valid response into enhanced entries and categories', async () => {
     const response = JSON.stringify({
       entries: [
         {
+          index: 0,
           description: 'Added real-time streaming to the API',
           category: 'New',
           scope: null,
-          breaking: null,
           leadIn: null,
         },
-        { description: 'Fixed null pointer in parser', category: 'Fixed', scope: null, breaking: null, leadIn: null },
+        { index: 1, description: 'Fixed null pointer in parser', category: 'Fixed', scope: null, leadIn: null },
         {
+          index: 2,
           description: 'Refactored config loading',
           category: 'Developer',
           scope: 'Code Quality',
-          breaking: null,
           leadIn: null,
         },
       ],
@@ -396,9 +416,9 @@ describe('enhanceAndCategorize()', () => {
   it('should make exactly one provider call for valid response', async () => {
     const response = JSON.stringify({
       entries: [
-        { description: 'a', category: 'General', scope: null, breaking: null, leadIn: null },
-        { description: 'b', category: 'General', scope: null, breaking: null, leadIn: null },
-        { description: 'c', category: 'General', scope: null, breaking: null, leadIn: null },
+        { index: 0, description: 'a', category: 'General', scope: null, leadIn: null },
+        { index: 1, description: 'b', category: 'General', scope: null, leadIn: null },
+        { index: 2, description: 'c', category: 'General', scope: null, leadIn: null },
       ],
     });
     const provider = makeMockProvider(response);
@@ -409,9 +429,9 @@ describe('enhanceAndCategorize()', () => {
   it('should preserve original entry fields (type, issueIds)', async () => {
     const response = JSON.stringify({
       entries: [
-        { description: 'New desc', category: 'New', scope: null, breaking: null, leadIn: null },
-        { description: 'Fixed desc', category: 'Fixed', scope: null, breaking: null, leadIn: null },
-        { description: 'Changed desc', category: 'Changed', scope: null, breaking: null, leadIn: null },
+        { index: 0, description: 'New desc', category: 'New', scope: null, leadIn: null },
+        { index: 1, description: 'Fixed desc', category: 'Fixed', scope: null, leadIn: null },
+        { index: 2, description: 'Changed desc', category: 'Changed', scope: null, leadIn: null },
       ],
     });
     const provider = makeMockProvider(response);
@@ -425,15 +445,14 @@ describe('enhanceAndCategorize()', () => {
   it('should clear scope when LLM returns null scope', async () => {
     const response = JSON.stringify({
       entries: [
-        { description: 'New desc', category: 'New', scope: null, breaking: null, leadIn: null },
-        { description: 'Fixed desc', category: 'Fixed', scope: null, breaking: null, leadIn: null },
-        { description: 'Changed desc', category: 'Changed', scope: null, breaking: null, leadIn: null },
+        { index: 0, description: 'New desc', category: 'New', scope: null, leadIn: null },
+        { index: 1, description: 'Fixed desc', category: 'Fixed', scope: null, leadIn: null },
+        { index: 2, description: 'Changed desc', category: 'Changed', scope: null, leadIn: null },
       ],
     });
     const provider = makeMockProvider(response);
     const result = await enhanceAndCategorize(provider, sampleEntries, llmContext);
 
-    // LLM returning null for scope means "no scope" — original scope is not preserved
     expect(result.enhancedEntries[0]?.scope).toBeUndefined();
   });
 
@@ -441,14 +460,14 @@ describe('enhanceAndCategorize()', () => {
     const response = JSON.stringify({
       entries: [
         {
+          index: 0,
           description: 'Real-time streaming to the API',
           category: 'New',
           scope: null,
-          breaking: null,
           leadIn: 'Streaming API',
         },
-        { description: 'Fixed null pointer', category: 'Fixed', scope: null, breaking: null, leadIn: null },
-        { description: 'Refactored config', category: 'Changed', scope: null, breaking: null, leadIn: null },
+        { index: 1, description: 'Fixed null pointer', category: 'Fixed', scope: null, leadIn: null },
+        { index: 2, description: 'Refactored config', category: 'Changed', scope: null, leadIn: null },
       ],
     });
     const provider = makeMockProvider(response);
@@ -470,9 +489,9 @@ describe('enhanceAndCategorize()', () => {
     let callCount = 0;
     const validResponse = JSON.stringify({
       entries: [
-        { description: 'Success after retry', category: 'New', scope: null, breaking: null, leadIn: null },
-        { description: 'Fixed', category: 'Fixed', scope: null, breaking: null, leadIn: null },
-        { description: 'Changed', category: 'Changed', scope: null, breaking: null, leadIn: null },
+        { index: 0, description: 'Success after retry', category: 'New', scope: null, leadIn: null },
+        { index: 1, description: 'Fixed', category: 'Fixed', scope: null, leadIn: null },
+        { index: 2, description: 'Changed', category: 'Changed', scope: null, leadIn: null },
       ],
     });
     const provider: LLMProvider & { callCount: number } = {
@@ -500,7 +519,7 @@ describe('enhanceAndCategorize()', () => {
   it('should return General fallback when all corrective retry attempts fail', async () => {
     const provider = makeMockProvider('always invalid json');
     const result = await enhanceAndCategorize(provider, sampleEntries, llmContext);
-    // Scopes and leadIns are stripped in the fallback path — they were never LLM-validated.
+    // Scopes and leadIns are stripped in the fallback path - they were never LLM-validated.
     expect(result.enhancedEntries[0]?.description).toBe('Add streaming support');
     expect(result.enhancedEntries[0]?.scope).toBeUndefined();
     expect(result.categories).toHaveLength(1);
@@ -508,23 +527,36 @@ describe('enhanceAndCategorize()', () => {
     expect(provider.callCount).toBe(3); // 1 initial + 2 corrective
   });
 
-  it('should truncate and warn when LLM returns more entries than expected', async () => {
-    const response = JSON.stringify({
-      entries: [
-        { description: 'Enhanced A', category: 'New', scope: null, breaking: null, leadIn: null },
-        { description: 'Enhanced B', category: 'Fixed', scope: null, breaking: null, leadIn: null },
-        { description: 'Enhanced C', category: 'Changed', scope: null, breaking: null, leadIn: null },
-        { description: 'Spurious extra', category: 'New', scope: null, breaking: null, leadIn: null },
-        { description: 'Another extra', category: 'Fixed', scope: null, breaking: null, leadIn: null },
+  it('should send a response with an extra entry back for correction instead of truncating it', async () => {
+    const valid = [
+      { index: 0, description: 'Enhanced A', category: 'New', scope: null, leadIn: null },
+      { index: 1, description: 'Enhanced B', category: 'Fixed', scope: null, leadIn: null },
+      { index: 2, description: 'Enhanced C', category: 'Changed', scope: null, leadIn: null },
+    ];
+    const responses = [
+      [
+        valid[0],
+        { index: 3, description: 'Spurious extra', category: 'New', scope: null, leadIn: null },
+        ...valid.slice(1),
       ],
-    });
-    const provider = makeMockProvider(response);
+      valid,
+    ];
+    const messagesSeen: LLMMessage[][] = [];
+    const provider: LLMProvider = {
+      name: 'mock',
+      capabilities: { systemRole: true, structuredOutputs: false, toolUse: false },
+      async complete(messages: LLMMessage[]): Promise<CompleteResult> {
+        messagesSeen.push(messages);
+        const content = JSON.stringify({ entries: responses[messagesSeen.length - 1] });
+        return { content, structured: JSON.parse(content) };
+      },
+    };
+
     const result = await enhanceAndCategorize(provider, sampleEntries, llmContext);
 
-    expect(provider.callCount).toBe(1);
-    expect(result.enhancedEntries).toHaveLength(3);
-    expect(result.enhancedEntries[0]?.description).toBe('Enhanced A');
-    expect(result.enhancedEntries[2]?.description).toBe('Enhanced C');
+    expect(messagesSeen).toHaveLength(2);
+    expect(messagesSeen[1]?.at(-1)?.content).toContain('unknown index 3');
+    expect(result.enhancedEntries.map((e) => e.description)).toEqual(['Enhanced A', 'Enhanced B', 'Enhanced C']);
   });
 
   it('should throw when provider errors on all attempts', async () => {
@@ -548,11 +580,11 @@ describe('enhanceAndCategorize()', () => {
         const userMsg = messages.find((m) => m.role === 'user')?.content ?? '';
         const count = (userMsg.match(/<entry /g) ?? []).length;
         chunkSizes.push(count);
-        const entries = Array.from({ length: count }, () => ({
+        const entries = Array.from({ length: count }, (_, index) => ({
+          index,
           description: 'ok',
           category: 'General',
           scope: null,
-          breaking: null,
           leadIn: null,
         }));
         const content = JSON.stringify({ entries });
@@ -585,11 +617,11 @@ describe('enhanceAndCategorize()', () => {
         const count = (userMsg.match(/<entry /g) ?? []).length;
         // First chunk (30 entries) succeeds; the small tail chunk (5) never validates → its fallback.
         if (count === 30) {
-          const entries = Array.from({ length: 30 }, () => ({
+          const entries = Array.from({ length: 30 }, (_, index) => ({
+            index,
             description: 'ok',
             category: 'New',
             scope: null,
-            breaking: null,
             leadIn: null,
           }));
           const content = JSON.stringify({ entries });
@@ -618,11 +650,11 @@ describe('enhanceAndCategorize()', () => {
       async complete(messages: LLMMessage[]): Promise<CompleteResult> {
         const userMsg = messages.find((m) => m.role === 'user')?.content ?? '';
         const count = (userMsg.match(/<entry /g) ?? []).length;
-        const entries = Array.from({ length: count }, () => ({
+        const entries = Array.from({ length: count }, (_, index) => ({
+          index,
           description: `enhanced-${emitted++}`,
           category: 'General',
           scope: null,
-          breaking: null,
           leadIn: null,
         }));
         const content = JSON.stringify({ entries });
@@ -640,9 +672,9 @@ describe('enhanceAndCategorize()', () => {
   it('should apply invalidScopeAction to disallowed scopes without retrying the LLM', async () => {
     const response = JSON.stringify({
       entries: [
-        { description: 'Updated CI', category: 'Developer', scope: 'CI', breaking: null, leadIn: null },
-        { description: 'Fixed bug', category: 'Fixed', scope: 'InvalidScope', breaking: null, leadIn: null },
-        { description: 'Refactored', category: 'Developer', scope: 'Code Quality', breaking: null, leadIn: null },
+        { index: 0, description: 'Updated CI', category: 'Developer', scope: 'CI', leadIn: null },
+        { index: 1, description: 'Fixed bug', category: 'Fixed', scope: 'InvalidScope', leadIn: null },
+        { index: 2, description: 'Refactored', category: 'Developer', scope: 'Code Quality', leadIn: null },
       ],
     });
 
@@ -681,9 +713,9 @@ describe('enhanceAndCategorize()', () => {
         capturedMessages = messages;
         const content = JSON.stringify({
           entries: [
-            { description: 'a', category: 'General', scope: null, breaking: null, leadIn: null },
-            { description: 'b', category: 'General', scope: null, breaking: null, leadIn: null },
-            { description: 'c', category: 'General', scope: null, breaking: null, leadIn: null },
+            { index: 0, description: 'a', category: 'General', scope: null, leadIn: null },
+            { index: 1, description: 'b', category: 'General', scope: null, leadIn: null },
+            { index: 2, description: 'c', category: 'General', scope: null, leadIn: null },
           ],
         });
         return { content, structured: JSON.parse(content) };
@@ -700,14 +732,13 @@ describe('enhanceAndCategorize()', () => {
   });
 
   it('should return General fallback when response has fewer entries than input', async () => {
-    // Only 1 entry in response for 3 inputs — count mismatch exhausts corrective retries → fallback.
+    // Missing indexes exhaust corrective retries → fallback.
     const response = JSON.stringify({
-      entries: [{ description: 'Only first', category: 'New', scope: null, breaking: null, leadIn: null }],
+      entries: [{ index: 0, description: 'Only first', category: 'New', scope: null, leadIn: null }],
     });
 
     const provider = makeMockProvider(response);
     const result = await enhanceAndCategorize(provider, sampleEntries, llmContext);
-    // Scopes and leadIns are stripped in the fallback path — they were never LLM-validated.
     expect(result.enhancedEntries[0]?.description).toBe('Add streaming support');
     expect(result.enhancedEntries[0]?.scope).toBeUndefined();
     expect(result.categories[0]?.category).toBe('General');
@@ -721,7 +752,7 @@ describe('enhanceAndCategorize()', () => {
       async complete(messages: LLMMessage[]): Promise<CompleteResult> {
         capturedMessages = messages;
         const content = JSON.stringify({
-          entries: [{ description: 'Added feature', category: 'New', scope: null, breaking: null, leadIn: null }],
+          entries: [{ index: 0, description: 'Added feature', category: 'New', scope: null, leadIn: null }],
         });
         return { content };
       },
@@ -737,10 +768,6 @@ describe('enhanceAndCategorize()', () => {
     expect(systemMsg?.content).toContain('Group into meaningful categories');
   });
 });
-
-// ---------------------------------------------------------------------------
-// generateReleaseNotes
-// ---------------------------------------------------------------------------
 
 describe('generateReleaseNotes()', () => {
   it('should return the provider response', async () => {
@@ -758,24 +785,20 @@ describe('generateReleaseNotes()', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// capabilities: schema options gating
-// ---------------------------------------------------------------------------
-
 describe('capabilities: schema options gating', () => {
   const threeEntryResponse = JSON.stringify({
     entries: [
-      { description: 'a', category: 'General', scope: null, breaking: null, leadIn: null },
-      { description: 'b', category: 'General', scope: null, breaking: null, leadIn: null },
-      { description: 'c', category: 'General', scope: null, breaking: null, leadIn: null },
+      { index: 0, description: 'a', category: 'General', scope: null, leadIn: null },
+      { index: 1, description: 'b', category: 'General', scope: null, leadIn: null },
+      { index: 2, description: 'c', category: 'General', scope: null, leadIn: null },
     ],
   });
 
   const threeEntryCategorizeResponse = JSON.stringify({
     entries: [
-      { category: 'General', scope: null },
-      { category: 'General', scope: null },
-      { category: 'General', scope: null },
+      { index: 0, category: 'General', scope: null },
+      { index: 1, category: 'General', scope: null },
+      { index: 2, category: 'General', scope: null },
     ],
   });
 

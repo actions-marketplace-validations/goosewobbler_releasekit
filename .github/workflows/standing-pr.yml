@@ -1,207 +1,439 @@
 name: Standing Release PR
 
+# npm's trusted-publisher entry for each package names this file and the `release` environment: rename either and
+# publishing fails.
 on:
   push:
     branches: [main]
   pull_request:
-    # closed: merge handling (publish dispatch / immediate). labeled/unlabeled: re-run the
-    # standing-PR update so override labels on the OPEN PR apply immediately (#336).
-    types: [closed, labeled, unlabeled]
+    # Only the relay job runs on these: it dispatches the work on main.
+    types: [labeled, unlabeled, edited]
     branches: [main]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: 'Merged standing PR to publish again, as release:retry does. Leave empty to update the standing PR.'
+        type: string
+        default: ''
+      edited:
+        description: 'Cancel an update in progress, as a checkbox edit does'
+        type: boolean
+        default: false
 
-# Isolate only the `pull_request: closed` event into its own group; `push` and `workflow_dispatch`
-# stay together. The publish dispatch (detect-release-merge → trigger-publish) and the
-# update-release-pr work ride `push`/`workflow_dispatch` and MUST serialize. The `pull_request` run
-# is a no-op for normal merges (it only handles `release:immediate`) — but sharing the queue let it
-# supersede a queued publish-dispatch push run (GitHub keeps only the latest pending run per group),
-# silently dropping the publish (see #322). Mapping just `pull_request` to a separate group fixes
-# that without separating `workflow_dispatch` from `push` (which would let a manual re-trigger race
-# an in-flight push run).
-concurrency:
-  group: standing-release-pr-${{ github.event_name == 'pull_request' && 'pull-request' || 'main' }}
-  cancel-in-progress: false
-
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 env:
   TURBO_TELEMETRY_DISABLED: 1
 
 jobs:
-  # Runs first on every push to main so the downstream jobs can serialize on its output:
-  # if the push is the merge of a release/* PR, only `trigger-publish` runs (which dispatches
-  # release.yml); otherwise only `update-release-pr` runs. Without this gate, both would run
-  # in parallel and `update-release-pr` could collect the just-released commits as "unreleased"
-  # before the dispatched release.yml run finishes tagging.
-  detect-release-merge:
-    name: Detect release merge
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+  relay:
+    name: Relay to main
+    # Label and checkbox changes on the open standing PR, and `release:retry` on the merged one, run on main, where the
+    # `release` environment's secrets are. `sender.type != 'Bot'` stops the update's own body rewrite (an `edited`
+    # event) re-triggering it forever; matching on type rather than login also covers the App. The `release/` prefix and
+    # the label names, here and in `detect`, are hardcoded (workflow `if` can't read config); in-step config is
+    # authoritative.
+    if: >-
+      startsWith(github.event.pull_request.head.ref, 'release/') &&
+      (
+        (github.event.pull_request.state == 'open' && github.event.sender.type != 'Bot') ||
+        (
+          github.event.action == 'labeled' &&
+          github.event.label.name == 'release:retry' &&
+          github.event.pull_request.merged == true
+        )
+      )
+    permissions:
+      actions: write # start this workflow on main
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch on main
+        run: |
+          workflow="${GITHUB_WORKFLOW_REF%%@*}"
+          if [ "$MERGED" = true ]; then
+            gh workflow run "${workflow##*/}" --ref "$BASE_REF" -f pr="$PR"
+          else
+            gh workflow run "${workflow##*/}" --ref "$BASE_REF" -f edited="$EDITED"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR: ${{ github.event.pull_request.number }}
+          MERGED: ${{ github.event.pull_request.merged }}
+          EDITED: ${{ github.event.action == 'edited' }}
+
+  detect:
+    name: Detect Release
+    # Only a release job can replace a queued release, so a feeder push mustn't start one. The release job's CLI steps
+    # decide what publishes.
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
     outputs:
-      pr_number: ${{ steps.detect.outputs.pr_number }}
+      publish: ${{ steps.merged.outputs.publish }}
+      immediate: ${{ steps.merged.outputs.immediate }}
     steps:
-      # Sparse checkout of just the config file — avoids cloning the whole repo while letting
-      # the branch name come from a single source of truth (ci.standingPr.branch).
-      - name: Checkout config
+      - name: Read the PR merged as this commit
+        id: merged
+        run: |
+          prs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq 'map(select(.merged_at != null))')
+          # GitHub's commit-to-PR index can lag a merge by ~30s; the squash subject's `(#N)` can't.
+          subject=$(head -n1 <<<"$COMMIT_MESSAGE")
+          if [ "$prs" = '[]' ] && [[ $subject =~ \(#([0-9]+)\)[[:space:]]*$ ]]; then
+            pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/${BASH_REMATCH[1]}" 2>/dev/null) || pr=null
+            prs=$(jq --arg sha "$GITHUB_SHA" '[select(.merge_commit_sha? == $sha)]' <<<"$pr")
+          fi
+          echo "publish=$(jq 'any(.[]; .head.ref | startswith("release/"))' <<<"$prs")" >> "$GITHUB_OUTPUT"
+          echo "immediate=$(jq 'any(.[]; (.head.ref | startswith("release/") | not) and any(.labels[]; .name == "release:immediate"))' <<<"$prs")" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+
+  update:
+    name: Update Release PR
+    needs: detect
+    # An immediate release's push is left to the reconcile job, so the standing PR doesn't offer what it publishes.
+    if: >-
+      !cancelled() &&
+      needs.detect.outputs.immediate != 'true' &&
+      (
+        github.event_name == 'push' ||
+        (github.event_name == 'workflow_dispatch' && inputs.pr == '')
+      )
+    environment: release
+    # GitHub replaces a group's pending job with any newer one, which is safe for rebuilds because an update gives the
+    # same result whatever started it. A checkbox edit also cancels the one in progress, so rapid ticks collapse to one.
+    concurrency:
+      group: standing-release-pr
+      cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && inputs.edited }}
+    permissions:
+      contents: write # push to release/next
+      pull-requests: write # create/update/close the standing PR and its comments
+      statuses: write # post the releasekit/standing-pr status check
+    env:
+      RELEASE_APP_ID: ${{ secrets.RELEASE_APP_ID }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mint App token
+        id: app-token
+        # `if` can't read secrets, hence the job's RELEASE_APP_ID env. Without it, every step uses GITHUB_TOKEN.
+        if: env.RELEASE_APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token || github.token }}
+
+      - name: Setup workspace
+        uses: ./.github/workflows/actions/setup-workspace
+
+      - name: Build packages
+        run: pnpm build
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Use the App's git identity
+        # So commits and tags name the App. Its noreply email needs the bot user's ID, hence the API call.
+        if: steps.app-token.outputs.app-slug != ''
+        run: |
+          name="${SLUG}[bot]"
+          id=$(gh api "/users/$name" --jq .id)
+          git config user.name "$name"
+          git config user.email "$id+$name@users.noreply.github.com"
+        env:
+          SLUG: ${{ steps.app-token.outputs.app-slug }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+
+      - name: Update standing release PR
+        # --ack shows an in-progress banner on the standing PR while a relayed label or checkbox change is applied.
+        run: node packages/release/dist/cli.js standing-pr update --ack
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+
+  release:
+    name: Release
+    needs: detect
+    # A merged `release:immediate` PR runs it too, to publish any standing release still waiting for its tags first.
+    if: >-
+      !cancelled() &&
+      (
+        needs.detect.outputs.publish == 'true' ||
+        needs.detect.outputs.immediate == 'true' ||
+        (github.event_name == 'workflow_dispatch' && inputs.pr != '')
+      )
+    environment: release
+    # No update joins this group, so none can replace a queued release.
+    concurrency: standing-release
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+      id-token: write # npm OIDC trusted publishing
+    env:
+      RELEASE_APP_ID: ${{ secrets.RELEASE_APP_ID }}
+    runs-on: ubuntu-latest
+    outputs:
+      action_tag: ${{ steps.tag.outputs.action_tag }}
+    steps:
+      - name: Mint App token
+        id: app-token
+        if: env.RELEASE_APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token || github.token }}
+
+      # `resolve` needs a built CLI, so main's tip is built first; the publish uses the merge commit's own build.
+      - name: Setup workspace
+        uses: ./.github/workflows/actions/setup-workspace
+
+      - name: Build packages
+        run: pnpm build
+
+      - name: Find the standing release
+        id: target
+        # On a push, the merged standing PR still missing its tags, so it still publishes when a newer push's run
+        # replaced the merge's own. The publish refuses any checkout but its merge commit.
+        run: |
+          node packages/release/dist/cli.js standing-pr resolve ${PR:+--pr "$PR"} --output "$RUNNER_TEMP/target.json"
+          echo "pr=$(jq -r '.data.pr // empty' "$RUNNER_TEMP/target.json")" >> "$GITHUB_OUTPUT"
+          echo "sha=$(jq -r '.data.mergeSha // empty' "$RUNNER_TEMP/target.json")" >> "$GITHUB_OUTPUT"
+        env:
+          PR: ${{ inputs.pr }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+
+      - name: Check out its merge commit
+        if: steps.target.outputs.sha != '' && steps.target.outputs.sha != github.sha
         uses: actions/checkout@v7
         with:
-          sparse-checkout: releasekit.config.json
-          sparse-checkout-cone-mode: false
+          ref: ${{ steps.target.outputs.sha }}
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token || github.token }}
 
-      - name: Find PR for merge commit
-        id: detect
-        env:
-          COMMIT_SHA: ${{ github.sha }}
-          COMMIT_MSG: ${{ github.event.head_commit.message }}
-          REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
+      - name: Setup workspace
+        if: steps.target.outputs.sha != '' && steps.target.outputs.sha != github.sha
+        uses: ./.github/workflows/actions/setup-workspace
+
+      - name: Build packages
+        if: steps.target.outputs.sha != '' && steps.target.outputs.sha != github.sha
+        run: pnpm build
+
+      - name: Configure git
         run: |
-          set -euo pipefail
-          STANDING_PR_BRANCH=$(jq -r '.ci.standingPr.branch // "release/next"' releasekit.config.json)
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          # Primary path: parse the PR number from the squash-merge subject `(#N)` suffix.
-          # GitHub's commits→PRs cross-reference index is eventually consistent and can return
-          # an empty list for ~30s after a merge. Looking up the PR object by number is
-          # immediately stable, so when we know the number from the subject we skip the racy
-          # endpoint entirely. Falls back to the API approach if the subject doesn't match
-          # (merge commit, rebase merge, direct push).
-          PR_NUM=""
-          SUBJECT=$(printf '%s\n' "$COMMIT_MSG" | head -1)
-          if [[ "$SUBJECT" =~ \(#([0-9]+)\)[[:space:]]*$ ]]; then
-            CANDIDATE="${BASH_REMATCH[1]}"
-            HEAD_REF=$(gh pr view "$CANDIDATE" --repo "$REPO" --json headRefName --jq '.headRefName' 2>/dev/null || echo "")
-            if [ "$HEAD_REF" = "$STANDING_PR_BRANCH" ]; then
-              PR_NUM="$CANDIDATE"
-            else
-              echo "Subject references PR #$CANDIDATE but its head ref ('$HEAD_REF') is not '$STANDING_PR_BRANCH' — not a standing-PR merge"
-            fi
+      - name: Use the App's git identity
+        if: steps.app-token.outputs.app-slug != ''
+        run: |
+          name="${SLUG}[bot]"
+          id=$(gh api "/users/$name" --jq .id)
+          git config user.name "$name"
+          git config user.email "$id+$name@users.noreply.github.com"
+        env:
+          SLUG: ${{ steps.app-token.outputs.app-slug }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+
+      - name: Publish from standing release PR
+        if: steps.target.outputs.sha != ''
+        run: node packages/release/dist/cli.js standing-pr publish --pr "$PR" --npm-auth oidc
+        env:
+          PR: ${{ steps.target.outputs.pr }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+
+      - name: Find the action tag
+        id: tag
+        if: steps.target.outputs.sha != ''
+        # Read from git, not the CLI's output, so the dist still gets built if that output is lost.
+        run: |
+          tag=$(git tag --points-at HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+          if [ -z "$tag" ]; then
+            echo "::error::The publish succeeded but left no vX.Y.Z tag on HEAD, so the action dist wouldn't be built."
+            exit 1
           fi
+          echo "action_tag=$tag" >> "$GITHUB_OUTPUT"
 
-          # Fallback path: ask the API for PRs cross-referencing this commit. Used when the
-          # subject doesn't carry a PR number (non-squash merges) or when the candidate's head
-          # ref didn't match. Retry on API errors (rate limits, 5xx, network blips); a
-          # successful empty result means there's no PR for this commit.
-          if [ -z "$PR_NUM" ]; then
-            PRS=""
-            for attempt in 1 2 3; do
-              if PRS=$(gh api "repos/$REPO/commits/$COMMIT_SHA/pulls" 2>&1); then
-                break
-              fi
-              if [ "$attempt" -lt 3 ]; then
-                echo "::warning::gh api failed (attempt $attempt/3): $PRS — retrying after ${attempt}s"
-                sleep "$attempt"
-                PRS=""
-              else
-                echo "::error::gh api failed after 3 attempts: $PRS"
-                exit 1
-              fi
-            done
+      - name: Remove retry label
+        # Each application is exactly one retry; re-apply the label to retry again.
+        if: always() && inputs.pr != ''
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$PR/labels/release%3Aretry" || true
+        env:
+          PR: ${{ inputs.pr }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
 
-            PR_NUM=$(echo "$PRS" | jq --arg branch "$STANDING_PR_BRANCH" -r \
-              '[.[] | select(.head.ref == $branch)][0].number // empty')
-          fi
-
-          if [ -n "$PR_NUM" ]; then
-            echo "pr_number=$PR_NUM" >> "$GITHUB_OUTPUT"
-            echo "Detected standing PR merge: PR #$PR_NUM (head: $STANDING_PR_BRANCH)"
-          else
-            echo "No standing PR merge detected for this push (looking for head: $STANDING_PR_BRANCH)"
-          fi
-
-  update-release-pr:
-    name: Update Release PR
-    needs: detect-release-merge
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.detect-release-merge.outputs.pr_number == ''
-    uses: ./.github/workflows/_standing-pr-update.reusable.yml
+  immediate:
+    name: Immediate Release
+    needs: [detect, release]
+    # A job of its own after `release`: it mustn't bump on top of an untagged standing release, and must build the
+    # pushed commit, not that release's merge commit.
+    if: needs.detect.outputs.immediate == 'true' && needs.release.result == 'success'
+    environment: release
+    concurrency: standing-release
     permissions:
       contents: write
       pull-requests: write
-    secrets:
-      OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+      statuses: write
+      id-token: write # npm OIDC trusted publishing
+    env:
+      RELEASE_APP_ID: ${{ secrets.RELEASE_APP_ID }}
+    runs-on: ubuntu-latest
+    outputs:
+      action_tag: ${{ steps.tag.outputs.action_tag }}
+    steps:
+      - name: Mint App token
+        id: app-token
+        if: env.RELEASE_APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
 
-  # A label change on the OPEN standing PR re-runs the update so bump/scope/channel overrides apply
-  # within seconds instead of waiting for the next push (#336). Separate from update-release-pr
-  # because that one depends on detect-release-merge, which is skipped on pull_request events.
-  # `state == 'open'` keeps this off the merged-PR label events handled by trigger-immediate. The
-  # CLI bypasses the skip-pattern guard on label events (the checked-out HEAD is the prep commit).
-  update-on-label:
-    name: Update Release PR (label change)
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token || github.token }}
+
+      - name: Setup workspace
+        uses: ./.github/workflows/actions/setup-workspace
+
+      - name: Build packages
+        run: pnpm build
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Use the App's git identity
+        if: steps.app-token.outputs.app-slug != ''
+        run: |
+          name="${SLUG}[bot]"
+          id=$(gh api "/users/$name" --jq .id)
+          git config user.name "$name"
+          git config user.email "$id+$name@users.noreply.github.com"
+        env:
+          SLUG: ${{ steps.app-token.outputs.app-slug }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+
+      - name: Direct release (bypassing standing PR)
+        # The CLI reads the merged PR and its labels for the pushed commit from GitHub.
+        run: node packages/release/dist/cli.js release --npm-auth oidc --output "$RUNNER_TEMP/release.json"
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+
+      - name: Find the action tag
+        id: tag
+        # Read from git, as in `release`, but no tag is fine when there was nothing to release.
+        run: |
+          tag=$(git tag --points-at HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+          if [ -z "$tag" ] && jq -e '.data.versionOutput' "$RUNNER_TEMP/release.json" >/dev/null 2>&1; then
+            echo "::error::The release succeeded but left no vX.Y.Z tag on HEAD, so the action dist wouldn't be built."
+            exit 1
+          fi
+          echo "action_tag=$tag" >> "$GITHUB_OUTPUT"
+
+  reconcile:
+    name: Reconcile Release PR
+    needs: [release, immediate]
     if: >-
-      github.event_name == 'pull_request' &&
-      (github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
-      github.event.pull_request.state == 'open' &&
-      startsWith(github.event.pull_request.head.ref, 'release/')
-    uses: ./.github/workflows/_standing-pr-update.reusable.yml
+      !cancelled() &&
+      needs.release.result == 'success' &&
+      needs.immediate.result != 'failure'
+    environment: release
+    # The rebuild group, so it queues with the updates rather than racing them.
+    concurrency:
+      group: standing-release-pr
+      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write
-    secrets:
-      OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
-
-  # Same architectural constraint as `trigger-publish` below: any OIDC publish triggered from
-  # `standing-pr.yml` would have `workflow_ref = standing-pr.yml`, which doesn't match the
-  # `release.yml` trusted-publisher entry on npmjs.com (only one is allowed per package). So
-  # immediate releases are dispatched to `release.yml workflow_dispatch` too. The
-  # `reconcile_after=true` flag tells release.yml to rebuild the standing PR after the publish
-  # succeeds, replacing what used to be the `reconcile-standing-pr` job here.
-  trigger-immediate:
-    name: Trigger immediate release via release.yml
-    # action == 'closed' matters now that labeled/unlabeled are subscribed: a label added to the
-    # already-merged immediate PR also satisfies merged == true and would dispatch a second publish.
-    if: >
-      github.event_name == 'pull_request' &&
-      github.event.action == 'closed' &&
-      github.event.pull_request.merged == true &&
-      contains(github.event.pull_request.labels.*.name, 'release:immediate')
+      statuses: write
+    env:
+      RELEASE_APP_ID: ${{ secrets.RELEASE_APP_ID }}
     runs-on: ubuntu-latest
-    permissions:
-      actions: write
     steps:
-      - name: Dispatch release.yml
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          gh workflow run release.yml \
-            --repo "$REPO" \
-            --ref main \
-            --field packages=all \
-            --field bump=auto \
-            --field npm_auth=oidc \
-            --field sync=true \
-            --field dry_run=false \
-            --field reconcile_after=true
-          echo "Dispatched release.yml for immediate release of PR #$PR_NUMBER"
-          echo "Watch publish progress: https://github.com/$REPO/actions/workflows/release.yml"
+      - name: Mint App token
+        id: app-token
+        if: env.RELEASE_APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
 
-  # Trigger release.yml via workflow_dispatch instead of running the publish here directly.
-  # npm trusted publishing matches the OIDC token's top-level `workflow_ref` claim (only one
-  # trusted-publisher entry per package, currently `release.yml`), so any publish triggered from
-  # `standing-pr.yml` would be rejected with ENEEDAUTH. Routing through `gh workflow run
-  # release.yml` makes the dispatched run's `workflow_ref` resolve to `release.yml`, which
-  # matches the trusted-publisher config and lets OIDC trusted publishing succeed.
-  trigger-publish:
-    name: Trigger publish via release.yml
-    needs: detect-release-merge
-    if: needs.detect-release-merge.outputs.pr_number != ''
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-    steps:
-      - name: Dispatch release.yml
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ needs.detect-release-merge.outputs.pr_number }}
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token || github.token }}
+
+      - name: Setup workspace
+        uses: ./.github/workflows/actions/setup-workspace
+
+      - name: Build packages
+        run: pnpm build
+
+      - name: Configure git
         run: |
-          set -euo pipefail
-          gh workflow run release.yml \
-            --repo "$REPO" \
-            --ref main \
-            --field "standing_pr_number=$PR_NUMBER"
-          echo "Dispatched release.yml with standing_pr_number=$PR_NUMBER"
-          echo "Watch publish progress: https://github.com/$REPO/actions/workflows/release.yml"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Use the App's git identity
+        if: steps.app-token.outputs.app-slug != ''
+        run: |
+          name="${SLUG}[bot]"
+          id=$(gh api "/users/$name" --jq .id)
+          git config user.name "$name"
+          git config user.email "$id+$name@users.noreply.github.com"
+        env:
+          SLUG: ${{ steps.app-token.outputs.app-slug }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+
+      - name: Update standing release PR
+        # Rebuilds now, e.g. to offer graduation of the prereleases that just shipped. `--reconcile` because main's tip
+        # is now a release commit, which a plain update skips.
+        run: node packages/release/dist/cli.js standing-pr update --reconcile
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+
+  # Outside `standing-release`, where a queued dist build would replace a queued release.
+  action-dist:
+    name: Build and tag action dist
+    needs: release
+    # The implicit success() would skip this on a dispatched retry, where `detect` is skipped.
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.release.outputs.action_tag != '' }}
+    uses: ./.github/workflows/_action-release.reusable.yml
+    permissions:
+      contents: write
+    with:
+      tag: ${{ needs.release.outputs.action_tag }}
+    # The App's secrets are environment secrets, which reach a reusable workflow only through `inherit`.
+    secrets: inherit
+
+  action-dist-immediate:
+    name: Build and tag action dist (immediate)
+    needs: immediate
+    if: needs.immediate.outputs.action_tag != ''
+    uses: ./.github/workflows/_action-release.reusable.yml
+    permissions:
+      contents: write
+    with:
+      tag: ${{ needs.immediate.outputs.action_tag }}
+    secrets: inherit

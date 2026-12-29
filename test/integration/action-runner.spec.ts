@@ -1,7 +1,9 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { parse } from 'yaml';
 import {
   buildBackfillArgs,
   buildGateArgs,
@@ -12,6 +14,7 @@ import {
   buildReleaseSummary,
   buildStandingPRPublishArgs,
   buildStandingPRUpdateArgs,
+  MODES,
   parseInputs,
   parseReleaseOutput,
   resolveReleaseTags,
@@ -26,6 +29,94 @@ describe('action runner', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
     tempDirs.length = 0;
+  });
+
+  it.each(['gate', 'standing-pr-update', 'standing-pr-publish', 'refresh-after-release'])(
+    'should reject dry-run for %s, which would otherwise run for real',
+    (mode) => {
+      expect(() => parseInputs({ INPUT_MODE: mode, INPUT_DRY_RUN: 'true' })).toThrow(
+        `dry-run is not supported for mode "${mode}"`,
+      );
+    },
+  );
+
+  it('should reject dry-run in runAction too, for a caller that skips parseInputs', async () => {
+    await expect(runAction({ mode: 'standing-pr-publish', dryRun: 'true' })).rejects.toThrow(
+      'dry-run is not supported for mode "standing-pr-publish"',
+    );
+  });
+
+  it.each(Object.keys(MODES))(
+    'should resolve the same push access for %s in action.yml as in the mode table',
+    (mode) => {
+      const action = parse(fs.readFileSync(path.join(import.meta.dirname, '../../action.yml'), 'utf-8'));
+      const step = action.runs.steps.find((s: { id?: string }) => s.id === 'access');
+      const pushes = (dryRun: string, apply: string) => {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'releasekit-action-access-'));
+        tempDirs.push(tempDir);
+        const output = path.join(tempDir, 'output');
+        execFileSync('bash', ['-e', '-c', step.run], {
+          env: { ...process.env, GITHUB_OUTPUT: output, INPUT_MODE: mode, INPUT_DRY_RUN: dryRun, INPUT_APPLY: apply },
+        });
+        return fs.readFileSync(output, 'utf-8').trim() === 'pushes=true';
+      };
+
+      const expected = MODES[mode]?.pushes;
+      expect(pushes('false', 'true')).toBe(expected !== false);
+      expect(pushes('false', 'false')).toBe(expected === true);
+      expect(pushes('true', 'true')).toBe(false);
+    },
+  );
+
+  it('should read dry-run case-insensitively, as action.yml does', () => {
+    expect(() => parseInputs({ INPUT_MODE: 'standing-pr-publish', INPUT_DRY_RUN: 'TRUE' })).toThrow(
+      'dry-run is not supported for mode "standing-pr-publish"',
+    );
+  });
+
+  it.each([
+    ['the npm-token input', { npmToken: 'input_token' }, 'job_token', 'input_token'],
+    ["the job's NPM_TOKEN when the input is unset", {}, 'job_token', 'job_token'],
+    ['no NPM_TOKEN when neither is set', {}, undefined, 'unset'],
+  ])('should pass the CLI %s', async (_label, input, jobToken, expected) => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'releasekit-action-runner-test-'));
+    tempDirs.push(tempDir);
+    const cliPath = path.join(tempDir, 'fake-cli.mjs');
+    fs.writeFileSync(cliPath, "console.log(process.env.NPM_TOKEN ?? 'unset')\n", 'utf-8');
+    const original = process.env.NPM_TOKEN;
+    if (jobToken === undefined) {
+      delete process.env.NPM_TOKEN;
+    } else {
+      process.env.NPM_TOKEN = jobToken;
+    }
+    try {
+      const result = await runAction({ mode: 'preview', projectDir: '.', ...input }, { cliPath });
+      expect(result.stdout.trim()).toBe(expected);
+    } finally {
+      if (original === undefined) {
+        delete process.env.NPM_TOKEN;
+      } else {
+        process.env.NPM_TOKEN = original;
+      }
+    }
+  });
+
+  it('should run backfill without --apply on a dry run', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'releasekit-action-runner-test-'));
+    tempDirs.push(tempDir);
+    const cliPath = path.join(tempDir, 'fake-cli.mjs');
+    fs.writeFileSync(cliPath, "console.log('ok')\n", 'utf-8');
+    const input = parseInputs({
+      INPUT_MODE: 'backfill',
+      INPUT_DRY_RUN: 'true',
+      INPUT_APPLY: 'true',
+      INPUT_ALL: 'true',
+    });
+
+    const result = await runAction(input, { cliPath });
+
+    expect(result.args).toContain('--all');
+    expect(result.args).not.toContain('--apply');
   });
 
   it('should build release args from inputs', () => {
@@ -53,8 +144,6 @@ describe('action runner', () => {
         'release',
         '--config',
         'releasekit.config.json',
-        '--project-dir',
-        '.',
         '--bump',
         'minor',
         '--prerelease',
@@ -99,8 +188,6 @@ describe('action runner', () => {
     expect(args).toEqual(
       expect.arrayContaining([
         'release',
-        '--project-dir',
-        '.',
         '--bump',
         'prerelease',
         '--branch',
@@ -140,8 +227,6 @@ describe('action runner', () => {
         'preview',
         '--config',
         'releasekit.config.json',
-        '--project-dir',
-        '.',
         '--pr',
         '42',
         '--repo',
@@ -169,8 +254,6 @@ describe('action runner', () => {
         '--json',
         '--config',
         'releasekit.config.json',
-        '--project-dir',
-        '.',
         '--npm-auth',
         'oidc',
         '--pr',
@@ -208,7 +291,7 @@ describe('action runner', () => {
 
   it('should build refresh-after-release args', () => {
     const args = buildRefreshAfterReleaseArgs({ config: 'releasekit.config.json', projectDir: '.' });
-    expect(args).toEqual(['refresh-after-release', '--config', 'releasekit.config.json', '--project-dir', '.']);
+    expect(args).toEqual(['refresh-after-release', '--config', 'releasekit.config.json']);
   });
 
   it('should accept refresh-after-release mode and run the cli with its args', async () => {
@@ -223,7 +306,7 @@ describe('action runner', () => {
     );
 
     expect(result.status).toBe(0);
-    expect(result.args).toEqual(['refresh-after-release', '--config', 'releasekit.config.json', '--project-dir', '.']);
+    expect(result.args).toEqual(['refresh-after-release', '--config', 'releasekit.config.json']);
   });
 
   it('should parse INPUT_RECONCILE into the reconcile input', () => {
@@ -234,6 +317,26 @@ describe('action runner', () => {
 
     expect(parsed.reconcile).toBe('true');
   });
+
+  it.each([
+    ['true', true],
+    ['false', false],
+  ])(
+    'should pass --ack to standing-pr update only when the ack input is true (INPUT_ACK=%s)',
+    async (ack, expected) => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'releasekit-action-runner-test-'));
+      tempDirs.push(tempDir);
+      const cliPath = path.join(tempDir, 'fake-cli.mjs');
+      fs.writeFileSync(cliPath, 'console.log(JSON.stringify(process.argv.slice(2)))\n', 'utf-8');
+
+      const result = await runAction(parseInputs({ INPUT_MODE: 'standing-pr-update', INPUT_ACK: ack }), { cliPath });
+
+      expect(result.status).toBe(0);
+      const cliArgs = JSON.parse(result.stdout.trim());
+      expect(cliArgs.slice(0, 2)).toEqual(['standing-pr', 'update']);
+      expect(cliArgs.includes('--ack')).toBe(expected);
+    },
+  );
 
   it('should parse action env inputs', () => {
     const parsed = parseInputs({
@@ -341,12 +444,27 @@ describe('action runner', () => {
     expect(result.args).toContain('--dry-run');
   });
 
+  it('should run the cli in a relative project-dir without passing it again', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'releasekit-action-runner-test-'));
+    tempDirs.push(tempDir);
+    const projectDir = path.join(tempDir, 'app');
+    fs.mkdirSync(projectDir);
+    const cliPath = path.join(tempDir, 'fake-cli.mjs');
+    fs.writeFileSync(cliPath, 'console.log(process.cwd())\n', 'utf-8');
+
+    const result = await runAction(
+      { mode: 'release', projectDir: path.relative(process.cwd(), projectDir) },
+      { cliPath },
+    );
+
+    expect(result.stdout.trim()).toBe(fs.realpathSync(projectDir));
+    expect(result.args).not.toContain('--project-dir');
+  });
+
   it('should pass --output and read the structured result from that file (not stdout)', async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'releasekit-action-runner-test-'));
     tempDirs.push(tempDir);
     const cliPath = path.join(tempDir, 'fake-cli.mjs');
-    // The fake CLI writes JSON to its --output path and prints noise to stdout — outputJson must come
-    // from the file, immune to the stdout noise.
     fs.writeFileSync(
       cliPath,
       [
@@ -397,16 +515,7 @@ describe('action runner', () => {
     });
 
     expect(args).toEqual(
-      expect.arrayContaining([
-        'gate',
-        '--json',
-        '--config',
-        'releasekit.config.json',
-        '--project-dir',
-        '.',
-        '--scope',
-        'electron',
-      ]),
+      expect.arrayContaining(['gate', '--json', '--config', 'releasekit.config.json', '--scope', 'electron']),
     );
   });
 

@@ -1,7 +1,6 @@
-import * as fs from 'node:fs';
 import { createFakeForge } from '@releasekit/forge';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getEventActor, isAuthorizedActor, type StandingPrAuthorization } from '../../src/standing-pr/authorization.js';
+import { describe, expect, it, vi } from 'vitest';
+import { isAuthorizedActor, type StandingPrAuthorization } from '../../src/standing-pr/authorization.js';
 
 const authz = (overrides: Partial<StandingPrAuthorization> = {}): StandingPrAuthorization => ({
   requiredPermission: 'admin',
@@ -35,14 +34,13 @@ describe('isAuthorizedActor', () => {
 
   it('should match the allow-list case-insensitively (GitHub usernames are case-insensitive)', async () => {
     const forge = createFakeForge({ actorPermissions: { Alice: 'read' } });
-    // Configured as `Alice`, event delivers `alice` — must still authorize.
     expect(await isAuthorizedActor(forge, 'alice', 'User', authz({ allowedActors: ['Alice'] }))).toBe(true);
   });
 
   it('should reject an unknown actor (no login, or no repo access)', async () => {
     const forge = createFakeForge();
     expect(await isAuthorizedActor(forge, undefined, 'User', authz())).toBe(false);
-    expect(await isAuthorizedActor(forge, 'stranger', 'User', authz())).toBe(false); // unseeded → 'none'
+    expect(await isAuthorizedActor(forge, 'stranger', 'User', authz())).toBe(false);
   });
 
   it('should authorize a member of an allow-listed @org/team', async () => {
@@ -56,46 +54,6 @@ describe('isAuthorizedActor', () => {
     const forge = createFakeForge({ actorPermissions: { alice: 'admin' } });
     const teamSpy = vi.spyOn(forge, 'isTeamMember');
     expect(await isAuthorizedActor(forge, 'alice', 'User', authz({ allowedActors: ['@acme/releasers'] }))).toBe(true);
-    expect(teamSpy).not.toHaveBeenCalled(); // admin passed the threshold; team membership never queried
-  });
-});
-
-describe('getEventActor', () => {
-  const ORIG = process.env.GITHUB_EVENT_PATH;
-  let tmpFile: string;
-
-  beforeEach(() => {
-    tmpFile = `${process.env.TMPDIR ?? '/tmp'}/rk-event-${process.pid}.json`;
-  });
-  afterEach(() => {
-    if (ORIG === undefined) delete process.env.GITHUB_EVENT_PATH;
-    else process.env.GITHUB_EVENT_PATH = ORIG;
-    try {
-      fs.unlinkSync(tmpFile);
-    } catch {}
-  });
-
-  it('should read action, sender, and merged_by from the event payload', () => {
-    fs.writeFileSync(
-      tmpFile,
-      JSON.stringify({
-        action: 'edited',
-        sender: { login: 'alice', type: 'User' },
-        pull_request: { merged_by: { login: 'maintainer' } },
-      }),
-    );
-    process.env.GITHUB_EVENT_PATH = tmpFile;
-
-    expect(getEventActor()).toEqual({
-      action: 'edited',
-      login: 'alice',
-      type: 'User',
-      mergedBy: 'maintainer',
-    });
-  });
-
-  it('should return an empty actor when no event path is set', () => {
-    delete process.env.GITHUB_EVENT_PATH;
-    expect(getEventActor()).toEqual({});
+    expect(teamSpy).not.toHaveBeenCalled();
   });
 });

@@ -2,16 +2,12 @@ import type { CIConfig, ReleaseKitConfig } from '@releasekit/config';
 import { loadConfig as loadReleaseKitConfig } from '@releasekit/config';
 import { info, warn } from '@releasekit/core';
 import type { Forge } from '@releasekit/forge';
-import { getGitHubContext, getHeadCommitMessage, matchesSkipPattern } from '../git.js';
-import { fetchPRLabels, findMergedPRsSinceLastRelease, forgeFor, postOrUpdateComment } from '../github.js';
-import { DEFAULT_LABELS, type LabelConfig } from '../label-utils.js';
-import { resolveScopeToTarget } from '../release.js';
+import { getUpstreamSha, headSkipPattern, tagAfter } from '../git.js';
+import { fetchPRLabels, PRLookupError, postOrUpdateComment } from '../github.js';
+import { DEFAULT_LABELS, type LabelConfig, resolveScopeFlag } from '../label-utils.js';
+import { type ReleaseTrigger, resolveReleaseTrigger, type TriggerResolution } from '../release-trigger.js';
 import { evaluatePR, type PREvaluation } from './evaluate-pr.js';
 
-/**
- * Distinct comment marker for gate-notify comments. Kept separate from the preview marker
- * (`<!-- releasekit-preview -->`) so the two surfaces don't overwrite each other.
- */
 const NOTIFY_MARKER = '<!-- releasekit-gate-notify -->';
 
 export interface GateOutput {
@@ -20,14 +16,11 @@ export interface GateOutput {
   scope?: string;
   target?: string;
   stable?: boolean;
+  prerelease?: boolean;
   labels: string[];
   prNumbers: number[];
   blocked?: boolean;
   reason?: string;
-  /**
-   * Per-PR verdicts. The gate evaluates each PR independently — labels are NEVER unioned.
-   * This array reflects every PR found in the window since the last release tag.
-   */
   evaluations: PREvaluation[];
 }
 
@@ -38,100 +31,169 @@ export interface GateOptions {
   json?: boolean;
   verbose?: boolean;
   quiet?: boolean;
-  /**
-   * When true (default), the gate posts a comment on PRs whose labels indicated release
-   * intent but did not produce a release (e.g. `channel:prerelease` without `bump:*`, or
-   * conflicting bump labels). Disable for dry-runs / local scripts.
-   */
+  /** Comment on PRs whose release intent didn't produce a release; disable for dry runs and local scripts. */
   notify?: boolean;
 }
 
-export async function runGate(options: GateOptions): Promise<GateOutput> {
+const NO_TRIGGER_REASONS = {
+  context: 'No GitHub context available (missing GITHUB_REPOSITORY or GITHUB_SHA)',
+  token: 'No GITHUB_TOKEN available',
+};
+
+export async function runGate(
+  options: GateOptions,
+  { trigger, ...resolution }: TriggerResolution = resolveReleaseTrigger(),
+): Promise<GateOutput> {
   const releaseKitConfig = await loadReleaseKitConfig({ cwd: options.projectDir, configPath: options.config });
   const ciConfig = releaseKitConfig.ci;
 
-  // Check GitHub context (sha serves as a proxy for "are we in GitHub Actions?")
-  const githubContext = getGitHubContext();
-  if (!githubContext?.sha) {
-    return {
-      shouldRelease: false,
-      labels: [],
-      prNumbers: [],
-      evaluations: [],
-      reason: 'No GitHub context available (missing GITHUB_REPOSITORY or GITHUB_SHA)',
-    };
+  if (!trigger?.pushedSha) {
+    const reason = NO_TRIGGER_REASONS['missing' in resolution ? resolution.missing : 'context'];
+    return { shouldRelease: false, labels: [], prNumbers: [], evaluations: [], reason };
   }
 
-  // Check GitHub token
-  const token = githubContext.token;
-  if (!token) {
-    return {
-      shouldRelease: false,
-      labels: [],
-      prNumbers: [],
-      evaluations: [],
-      reason: 'No GITHUB_TOKEN available',
-    };
+  let result: GateOutput;
+  try {
+    result = await decideFromMergedPRs({
+      trigger,
+      releaseKitConfig,
+      projectDir: options.projectDir,
+      scope: options.scope,
+    });
+  } catch (err) {
+    if (!(err instanceof PRLookupError)) {
+      throw err;
+    }
+    warn(err.message);
+    return { shouldRelease: false, labels: [], prNumbers: [], evaluations: [], reason: err.message };
   }
 
-  // Find merged PRs since the last release tag (not just the triggering SHA) so that
-  // a labelled PR isn't silently dropped when a subsequent push (e.g. dependabot) cancels
-  // the original CI run and fires the gate with a different head_sha.
-  const forge = forgeFor({ token, owner: githubContext.owner, repo: githubContext.repo });
-  const prNumbers = await findMergedPRsSinceLastRelease(forge, options.projectDir);
-
-  if (prNumbers.length === 0) {
-    info('No merged PRs found since last release');
-    return {
-      shouldRelease: false,
-      labels: [],
-      prNumbers: [],
-      evaluations: [],
-      reason: 'No merged PRs found since last release',
-    };
-  }
-
-  const labelConfig = ciConfig?.labels ?? DEFAULT_LABELS;
-
-  // Evaluate each PR independently. Labels are never unioned across PRs — a PR with
-  // insufficient labels stays insufficient and CANNOT contaminate another PR's verdict.
-  // Fetches are independent so we parallelise them.
-  const evaluations = await Promise.all(
-    prNumbers.map((prNumber) =>
-      fetchPRLabels(forge, prNumber).then((labels) => evaluatePR(prNumber, labels, labelConfig, ciConfig)),
-    ),
-  );
-
-  const trigger = ciConfig?.releaseTrigger ?? 'label';
-  const result = await computeGateResult({
-    evaluations,
-    prNumbers,
-    options,
-    ciConfig,
-    releaseKitConfig,
-  });
-
-  // Notify users of PRs whose labels indicated release intent but didn't trigger one.
-  // Idempotent: postOrUpdateComment finds the existing notify-marker comment and updates it.
   if (options.notify !== false) {
-    await notifyInsufficientLabels(forge, evaluations, trigger, labelConfig);
+    await notifyInsufficientLabels(
+      trigger.forge,
+      result.evaluations,
+      ciConfig?.releaseTrigger ?? 'label',
+      ciConfig?.labels ?? DEFAULT_LABELS,
+    );
   }
 
   return result;
 }
 
+export interface MergedPRDecisionInput {
+  trigger: ReleaseTrigger;
+  releaseKitConfig: ReleaseKitConfig;
+  projectDir: string;
+  scope?: string;
+}
+
+/**
+ * The gate's verdict on the merged PR of the commit being released, shared by `gate` and `release`. `prNumbers` is
+ * empty for a direct push; a failed lookup throws a {@link PRLookupError}.
+ */
+export async function decideFromMergedPRs(input: MergedPRDecisionInput): Promise<GateOutput> {
+  const { trigger } = input;
+  const verdict = await decideForCommit(input);
+  if (!trigger.testedSha || !verdict.shouldRelease) {
+    return verdict;
+  }
+  const untested = await untestedTip(input, trigger.testedSha);
+  if (!untested) {
+    return verdict;
+  }
+  const winner = verdict.evaluations.find((e) => e.shouldRelease);
+  const subject = winner ? `PR #${winner.prNumber}` : 'the pushed commit';
+  const reason = `Not releasing ${subject}: the triggering workflow run tested ${trigger.testedSha.slice(0, 7)}, not ${untested}`;
+  warn(reason);
+  const { labels, prNumbers, evaluations } = verdict;
+  return { shouldRelease: false, labels, prNumbers, evaluations, reason };
+}
+
+async function untestedTip(input: MergedPRDecisionInput, testedSha: string): Promise<string | undefined> {
+  const { pushedSha } = input.trigger;
+  if (pushedSha && pushedSha !== testedSha) {
+    return `${pushedSha.slice(0, 7)}, the default branch's tip`;
+  }
+  // `skip-checkout` can sync the checkout past GITHUB_SHA; origin's tip, unlike HEAD, excludes the job's own commits.
+  const upstream = await getUpstreamSha(input.projectDir);
+  if (upstream && upstream !== testedSha) {
+    return `${upstream.slice(0, 7)}, the checked-out branch's tip`;
+  }
+  return undefined;
+}
+
+async function decideForCommit(input: MergedPRDecisionInput): Promise<GateOutput> {
+  const { trigger, releaseKitConfig, projectDir, scope } = input;
+  const { forge, releaseSha } = trigger;
+  const ciConfig = releaseKitConfig.ci;
+
+  // A re-run keeps its GITHUB_SHA, but `skip-checkout` syncs past that commit's release, so its labels would bump again.
+  // Only a sync tag covers every package; the version step checks each package's own tag.
+  const releasedIn =
+    releaseSha && (releaseKitConfig.version?.sync ?? true) ? await tagAfter(releaseSha, projectDir) : null;
+  if (releasedIn) {
+    const reason = `The pushed commit was already released in ${releasedIn}`;
+    info(reason);
+    return { shouldRelease: false, labels: [], prNumbers: [], evaluations: [], reason };
+  }
+
+  const prNumbers = await trigger.mergedPRs();
+  // Commit mode releases every push, so a direct push releases from commits; elsewhere it has no labels to release by.
+  const directPushReleases =
+    prNumbers.length === 0 &&
+    (ciConfig?.releaseTrigger ?? 'label') === 'commit' &&
+    (ciConfig?.releaseStrategy ?? 'direct') === 'direct';
+  if (prNumbers.length === 0 && !directPushReleases) {
+    info('The pushed commit is not from a merged PR');
+    return {
+      shouldRelease: false,
+      labels: [],
+      prNumbers: [],
+      evaluations: [],
+      reason: 'The pushed commit is not from a merged PR',
+    };
+  }
+
+  const labelConfig = ciConfig?.labels ?? DEFAULT_LABELS;
+  const inStandingPr = (ciConfig?.releaseStrategy ?? 'direct') === 'standing-pr';
+
+  // Labels are never unioned across PRs, so one PR's labels can't change another's verdict.
+  const evaluations = await Promise.all(
+    prNumbers.map(async (prNumber) => {
+      const labels = await fetchPRLabels(forge, prNumber);
+      const headRef =
+        inStandingPr && labels.includes(labelConfig.immediate)
+          ? (await forge.getPullRequest(prNumber)).headRef
+          : undefined;
+      return evaluatePR(prNumber, labels, labelConfig, ciConfig, headRef);
+    }),
+  );
+
+  return computeGateResult({
+    evaluations,
+    prNumbers,
+    projectDir,
+    scope,
+    ciConfig,
+    releaseKitConfig,
+    directPushReleases,
+  });
+}
+
 interface ComputeGateInput {
   evaluations: PREvaluation[];
   prNumbers: number[];
-  options: GateOptions;
+  projectDir: string;
+  scope?: string;
   ciConfig: CIConfig | undefined;
   releaseKitConfig: ReleaseKitConfig;
+  /** A commit-mode direct push: no PR to evaluate, but it releases. */
+  directPushReleases: boolean;
 }
 
 async function computeGateResult(input: ComputeGateInput): Promise<GateOutput> {
-  const { evaluations, prNumbers, options, ciConfig, releaseKitConfig } = input;
+  const { evaluations, prNumbers, projectDir, scope, ciConfig, releaseKitConfig, directPushReleases } = input;
 
-  // Hard errors short-circuit (label conflict on a single PR)
   const blocked = evaluations.find((e) => e.blocked);
   if (blocked) {
     return {
@@ -145,29 +207,20 @@ async function computeGateResult(input: ComputeGateInput): Promise<GateOutput> {
     };
   }
 
-  // prNumbers is in git-log order (newest first), so the first releasable evaluation
-  // is the most recently merged valid PR.
   const winner = evaluations.find((e) => e.shouldRelease);
 
-  // Resolve scope: --scope CLI flag overrides PR-driven scope.
   let resolvedScope = winner?.scope;
   let resolvedTarget = winner?.target;
-  if (options.scope) {
-    if (!ciConfig?.scopeLabels || Object.keys(ciConfig.scopeLabels).length === 0) {
-      throw new Error(`--scope "${options.scope}" provided but ci.scopeLabels is not configured`);
-    }
-    resolvedTarget = resolveScopeToTarget(options.scope, ciConfig.scopeLabels);
-    resolvedScope = options.scope;
-    info(`Scope "${options.scope}" resolved to target: ${resolvedTarget}`);
+  if (scope) {
+    resolvedTarget = resolveScopeFlag(scope, ciConfig?.scopeLabels);
+    resolvedScope = scope;
   } else if (winner?.scope) {
     info(`Scope from PR #${winner.prNumber} label "scope:${winner.scope}" resolved to target: ${winner.target}`);
   }
 
-  if (!winner) {
-    // Surface the most-recent PR's reason — that's the one the user is most likely
-    // looking at (e.g. a merge that just landed). evaluations[0] is newest by git-log order.
-    const primaryReason = evaluations[0]?.reason ?? 'No PR in window has sufficient labels to trigger a release';
-    info(`No PR in window (${prNumbers.join(', ')}) has sufficient labels to trigger a release`);
+  if (!winner && !directPushReleases) {
+    const primaryReason = evaluations[0]?.reason ?? 'The merged PR has no labels that call for a release';
+    info(`The merged PR (${prNumbers.join(', ')}) has no labels that call for a release`);
     return {
       shouldRelease: false,
       stable: false,
@@ -178,28 +231,33 @@ async function computeGateResult(input: ComputeGateInput): Promise<GateOutput> {
     };
   }
 
-  // Skip-pattern check on the HEAD commit message. This is a global guard against the
-  // gate firing on its own release commits (e.g. "chore: release ..."). Applied AFTER the
-  // winner is picked because it depends on the head commit, not on labels.
-  const releaseConfig = releaseKitConfig.release;
-  if (releaseConfig?.ci?.skipPatterns?.length) {
-    const headCommit = await getHeadCommitMessage(options.projectDir);
-    if (headCommit) {
-      const matchedPattern = matchesSkipPattern(headCommit, releaseConfig.ci.skipPatterns);
-      if (matchedPattern) {
-        return {
-          shouldRelease: false,
-          bump: winner.bump,
-          scope: resolvedScope,
-          target: resolvedTarget,
-          stable: winner.stable,
-          labels: winner.labels,
-          prNumbers,
-          evaluations,
-          reason: `Commit matches skip pattern: "${matchedPattern}"`,
-        };
-      }
-    }
+  // Stops the gate firing on its own release commits.
+  const matchedPattern = await headSkipPattern(projectDir, releaseKitConfig.release?.ci?.skipPatterns);
+  if (matchedPattern) {
+    return {
+      shouldRelease: false,
+      bump: winner?.bump,
+      scope: resolvedScope,
+      target: resolvedTarget,
+      stable: winner?.stable,
+      labels: winner?.labels ?? [],
+      prNumbers,
+      evaluations,
+      reason: `Commit matches skip pattern: "${matchedPattern}"`,
+    };
+  }
+
+  if (!winner) {
+    info('The pushed commit is not from a merged PR, so it releases from commits');
+    return {
+      shouldRelease: true,
+      scope: resolvedScope,
+      target: resolvedTarget,
+      labels: [],
+      prNumbers,
+      evaluations,
+      reason: 'The pushed commit is not from a merged PR',
+    };
   }
 
   info(`Found labels on winning PR #${winner.prNumber}: ${winner.labels.join(', ')}`);
@@ -210,6 +268,7 @@ async function computeGateResult(input: ComputeGateInput): Promise<GateOutput> {
     scope: resolvedScope,
     target: resolvedTarget,
     stable: winner.stable,
+    prerelease: winner.prerelease,
     labels: winner.labels,
     prNumbers,
     evaluations,
@@ -217,17 +276,17 @@ async function computeGateResult(input: ComputeGateInput): Promise<GateOutput> {
   };
 }
 
-/**
- * Whether a non-releasing evaluation warrants a comment on the PR.
- *
- * - Always notify on hard errors (`blocked`), in any trigger mode.
- * - In `label` mode, notify when the PR had release intent but no qualifying bump.
- * - In `commit` mode, don't notify on `release:skip` — that's deliberate, not user error.
- */
+/** In commit mode a non-release is a deliberate `release:skip`, not a user error, so only `blocked` notifies. */
 function shouldNotifyPR(e: PREvaluation, trigger: 'commit' | 'label'): boolean {
-  if (e.shouldRelease) return false;
-  if (e.blocked) return true;
-  if (!e.hasReleaseIntent) return false;
+  if (e.shouldRelease) {
+    return false;
+  }
+  if (e.blocked) {
+    return true;
+  }
+  if (!e.hasReleaseIntent) {
+    return false;
+  }
   return trigger === 'label';
 }
 
@@ -239,7 +298,9 @@ async function notifyInsufficientLabels(
 ): Promise<void> {
   await Promise.all(
     evaluations.map(async (e) => {
-      if (!shouldNotifyPR(e, trigger)) return;
+      if (!shouldNotifyPR(e, trigger)) {
+        return;
+      }
       try {
         const body = buildNotifyBody(e, labelConfig);
         await postOrUpdateComment(forge, e.prNumber, body, NOTIFY_MARKER);

@@ -4,6 +4,7 @@ import { publishFromDraft, runReleaseDraft } from '../draft/draft.js';
 import { runRelease } from '../release.js';
 import type { ReleaseOptions } from '../types.js';
 import { emitError, emitResult, failInput } from './emitResult.js';
+import { enterProjectDir } from './project-dir.js';
 
 export function createReleaseCommand(): Command {
   return new Command('release')
@@ -15,7 +16,7 @@ export function createReleaseCommand(): Command {
     .option('--stable', 'Graduate prerelease packages to stable without bumping', false)
     .option(
       '--allow-first-bump',
-      'Acknowledge applying a bump on a first release with an already-stable manifest (silences the overshoot warning)',
+      'Apply a bump on a first release with an already-stable manifest, which otherwise fails the run',
       false,
     )
     .option('-s, --sync', 'Use synchronized versioning across all packages', false)
@@ -46,7 +47,8 @@ export function createReleaseCommand(): Command {
     .option('--output <path>', 'Write the JSON result to a file instead of stdout')
     .option('-v, --verbose', 'Verbose logging', false)
     .option('-q, --quiet', 'Suppress non-error output', false)
-    .option('--project-dir <path>', 'Project directory', process.cwd())
+    .option('--project-dir <path>', 'Project directory to run commands in', process.cwd())
+    .hook('preAction', enterProjectDir)
     .action(async (opts) => {
       const io = { json: opts.json, output: opts.output };
 
@@ -91,15 +93,10 @@ export function createReleaseCommand(): Command {
       };
 
       try {
+        const run = opts.draft ? runReleaseDraft : runRelease;
         const result =
-          fromDraftNumber !== undefined
-            ? await publishFromDraft(fromDraftNumber, options)
-            : opts.draft
-              ? await runReleaseDraft(options)
-              : await runRelease(options);
+          fromDraftNumber !== undefined ? await publishFromDraft(fromDraftNumber, options) : await run(options);
 
-        // A dry run plans but never mutates state, so it is never "changed"; a real run changed
-        // state iff it produced version updates.
         const changed = !opts.dryRun && Boolean(result?.versionOutput?.updates?.length);
         emitResult(result, { ...io, changed });
 

@@ -2,6 +2,8 @@ import { Octokit } from '@octokit/rest';
 import { forgeErrorStatus } from './errors.js';
 import type {
   AssociatedPullRequest,
+  AuthoredBody,
+  CommentAuthor,
   CommitStatus,
   CreateLabelResult,
   Forge,
@@ -9,6 +11,7 @@ import type {
   IssueChanges,
   IssueDetails,
   IssueRef,
+  LabelEvent,
   MergeMethod,
   NewIssue,
   NewLabel,
@@ -28,33 +31,75 @@ import { isBotComment } from './types.js';
 
 const REPO_PERMISSIONS: readonly RepoPermission[] = ['admin', 'maintain', 'write', 'triage', 'read', 'none'];
 
-/** Releases are listed at most this many pages deep (100/page) — bounds the examples fetch. */
 const MAX_RELEASE_PAGES = 3;
 
-/** Open PRs are listed at most this many pages deep (100/page) — bounds the post-release refresh. */
-const MAX_OPEN_PR_PAGES = 5;
-
 type LabelLike = string | { name?: string | null };
+
+interface GraphQLActor {
+  login: string;
+  __typename: string;
+}
+
+interface AuthoredBodyNode {
+  body?: string;
+  lastEditedAt?: string | null;
+  author?: GraphQLActor | null;
+  editor?: GraphQLActor | null;
+  userContentEdits?: { nodes: Array<{ editor: GraphQLActor | null } | null> | null };
+}
+
+// `Comment` covers PRs, issues and issue comments.
+const AUTHORED_BODY_QUERY = `
+  query ($id: ID!) {
+    node(id: $id) {
+      ... on Comment {
+        body
+        lastEditedAt
+        author { login __typename }
+        editor { login __typename }
+        userContentEdits(first: 100) {
+          nodes { editor { login __typename } }
+        }
+      }
+    }
+  }
+`;
+
+// GraphQL reports a bot's login without the `[bot]` suffix REST uses, so `type` is what identifies it.
+function graphQLActor(actor: GraphQLActor | null | undefined): CommentAuthor | undefined {
+  return actor ? { login: actor.login, type: actor.__typename } : undefined;
+}
 
 function labelNames(labels: LabelLike[] | undefined): string[] {
   return (labels ?? []).map((label) => (typeof label === 'string' ? label : (label.name ?? '')));
 }
 
-/** Whether a createLabel error is GitHub's idempotent "label already exists" 422. */
+function toAuthor(user: { login: string; type: string } | null | undefined): CommentAuthor | undefined {
+  return user ? { login: user.login, type: user.type } : undefined;
+}
+
+function toComment(comment: {
+  id: number;
+  node_id: string;
+  body?: string;
+  user: { login: string; type: string } | null;
+}): ForgeComment {
+  return { id: comment.id, nodeId: comment.node_id, body: comment.body ?? '', user: toAuthor(comment.user) };
+}
+
 function isAlreadyExistsError(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) return false;
-  if ((error as { status?: number }).status !== 422) return false;
-  // A 422 for "already exists" carries an errors[].code === 'already_exists'. Other 422s (name too
-  // long, disallowed characters, …) are real validation failures and must surface to the caller.
+  if (typeof error !== 'object' || error === null) {
+    return false;
+  }
+  if ((error as { status?: number }).status !== 422) {
+    return false;
+  }
+  // Other 422s (name too long, disallowed characters) are real validation failures and must surface.
   const errors = (error as { response?: { data?: { errors?: Array<{ code?: string }> } } }).response?.data?.errors;
   return Array.isArray(errors) && errors.some((e) => e?.code === 'already_exists');
 }
 
-/**
- * Octokit-backed {@link Forge}. `owner`/`repo` are bound at construction so callers speak only in
- * domain terms. Methods map Octokit responses to the plain types in `./types.ts` and otherwise let
- * Octokit errors propagate — callers keep whatever status-specific handling they already had.
- */
+/** Octokit errors propagate unwrapped, so callers' status-specific handling still applies. */
 export class GitHubForge implements Forge {
   constructor(
     private readonly octokit: Octokit,
@@ -82,7 +127,9 @@ export class GitHubForge implements Forge {
       per_page: 1,
     });
     const pr = data[0];
-    return pr ? { number: pr.number, url: pr.html_url, labels: labelNames(pr.labels).filter(Boolean) } : null;
+    return pr
+      ? { number: pr.number, url: pr.html_url, labels: labelNames(pr.labels).filter(Boolean), nodeId: pr.node_id }
+      : null;
   }
 
   async listRecentlyClosedPullRequests(branch: string, limit: number): Promise<AssociatedPullRequest[]> {
@@ -97,23 +144,27 @@ export class GitHubForge implements Forge {
     return data.map((pr) => ({ number: pr.number, mergedAt: pr.merged_at }));
   }
 
-  async listOpenPullRequests(): Promise<OpenPullRequest[]> {
+  async listOpenPullRequests(base: string, limit: number): Promise<OpenPullRequest[]> {
     const prs: OpenPullRequest[] = [];
-    for (let page = 1; page <= MAX_OPEN_PR_PAGES; page++) {
+    const perPage = Math.min(limit, 100);
+    for (let page = 1; prs.length < limit; page++) {
       const { data } = await this.octokit.rest.pulls.list({
         ...this.base,
         state: 'open',
+        base,
         sort: 'updated',
         direction: 'desc',
-        per_page: 100,
+        per_page: perPage,
         page,
       });
       for (const pr of data) {
-        prs.push({ number: pr.number, headRef: pr.head.ref, draft: pr.draft ?? false, baseSha: pr.base.sha });
+        prs.push({ number: pr.number, headRef: pr.head.ref, baseRef: pr.base.ref });
       }
-      if (data.length < 100) break;
+      if (data.length < perPage) {
+        break;
+      }
     }
-    return prs;
+    return prs.slice(0, limit);
   }
 
   async getIssue(issueNumber: number): Promise<IssueDetails> {
@@ -123,12 +174,40 @@ export class GitHubForge implements Forge {
       title: data.title,
       labels: labelNames(data.labels),
       isPullRequest: Boolean(data.pull_request),
+      state: data.state === 'closed' ? 'closed' : 'open',
+      author: toAuthor(data.user),
+      ...(data.author_association ? { authorAssociation: data.author_association } : {}),
     };
   }
 
   async getPullRequest(prNumber: number): Promise<PullRequestDetails> {
     const { data } = await this.octokit.rest.pulls.get({ ...this.base, pull_number: prNumber });
-    return { body: data.body ?? '', labels: labelNames(data.labels) };
+    return {
+      body: data.body ?? '',
+      labels: labelNames(data.labels),
+      headSha: data.head?.sha,
+      headRef: data.head?.ref,
+      baseRef: data.base?.ref,
+      merged: data.merged,
+      mergeCommitSha: data.merge_commit_sha ?? undefined,
+      mergedBy: data.merged_by ? { login: data.merged_by.login, type: data.merged_by.type } : undefined,
+    };
+  }
+
+  async getAuthoredBody(nodeId: string): Promise<AuthoredBody> {
+    const { node } = await this.octokit.graphql<{ node: AuthoredBodyNode | null }>(AUTHORED_BODY_QUERY, {
+      id: nodeId,
+    });
+    if (node?.body === undefined) {
+      throw new Error(`No PR, issue or comment with node ID ${nodeId}`);
+    }
+    return {
+      body: node.body,
+      author: graphQLActor(node.author),
+      editor: graphQLActor(node.editor),
+      lastEditedAt: node.lastEditedAt ?? undefined,
+      editors: (node.userContentEdits?.nodes ?? []).map((edit) => graphQLActor(edit?.editor)),
+    };
   }
 
   async createPullRequest(pr: NewPullRequest): Promise<PullRequestRef> {
@@ -140,8 +219,8 @@ export class GitHubForge implements Forge {
     await this.octokit.rest.pulls.update({ ...this.base, pull_number: prNumber, ...changes });
   }
 
-  async mergePullRequest(prNumber: number, method: MergeMethod): Promise<void> {
-    await this.octokit.rest.pulls.merge({ ...this.base, pull_number: prNumber, merge_method: method });
+  async mergePullRequest(prNumber: number, method: MergeMethod, sha?: string): Promise<void> {
+    await this.octokit.rest.pulls.merge({ ...this.base, pull_number: prNumber, merge_method: method, sha });
   }
 
   async createIssue(issue: NewIssue): Promise<IssueRef> {
@@ -153,11 +232,9 @@ export class GitHubForge implements Forge {
     await this.octokit.rest.issues.update({ ...this.base, issue_number: issueNumber, ...changes });
   }
 
-  async findOpenIssueByLabel(label: string): Promise<IssueRef | null> {
-    // listForRepo returns issues AND PRs; a PR carries a `pull_request` field, so skip those — we
-    // only want a real issue. Paginate rather than read one page, so a page full of label-carrying
-    // PRs (or an older reusable issue) can't hide the issue and leave the caller stacking a duplicate.
-    // Default sort is newest-first, so the first real issue we reach is the most recent.
+  async listOpenIssuesByLabel(label: string): Promise<IssueRef[]> {
+    // listForRepo returns PRs too. Default sort is newest-first.
+    const issues: IssueRef[] = [];
     const iterator = this.octokit.paginate.iterator(this.octokit.rest.issues.listForRepo, {
       ...this.base,
       state: 'open',
@@ -166,26 +243,30 @@ export class GitHubForge implements Forge {
     });
     for await (const response of iterator) {
       for (const issue of response.data) {
-        if (!issue.pull_request) return { number: issue.number, url: issue.html_url };
+        if (!issue.pull_request) {
+          issues.push({ number: issue.number, url: issue.html_url });
+        }
       }
     }
-    return null;
+    return issues;
   }
 
   async getActorPermission(username: string): Promise<RepoPermission> {
     try {
       const { data } = await this.octokit.rest.repos.getCollaboratorPermissionLevel({ ...this.base, username });
-      // Prefer `role_name` — it distinguishes maintain/triage, which the coarse `permission`
-      // ('admin'|'write'|'read'|'none') collapses. Fall back to `permission` for older API shapes.
+      // `role_name` distinguishes maintain/triage, which the coarse `permission` collapses; `permission` is the
+      // fallback for older API shapes.
       const role = data.role_name as RepoPermission | undefined;
-      if (role && REPO_PERMISSIONS.includes(role)) return role;
+      if (role && REPO_PERMISSIONS.includes(role)) {
+        return role;
+      }
       return (data.permission as RepoPermission) ?? 'none';
     } catch (error) {
-      // 404 = not a collaborator / unknown user → genuinely no permission. Any other error (403 from a
-      // mis-scoped token, 429 rate limit, 5xx, network) means we CAN'T determine permission — surface
-      // it rather than silently reporting 'none', which would fail the gate closed for every real
-      // actor (even admins) with no diagnostic.
-      if (forgeErrorStatus(error) === 404) return 'none';
+      // 404 = not a collaborator / unknown user. Any other error means permission can't be determined - surface it
+      // rather than report 'none', which would fail the gate closed for every actor with no diagnostic.
+      if (forgeErrorStatus(error) === 404) {
+        return 'none';
+      }
       throw error;
     }
   }
@@ -193,13 +274,14 @@ export class GitHubForge implements Forge {
   async isTeamMember(org: string, teamSlug: string, username: string): Promise<boolean> {
     try {
       const { data } = await this.octokit.rest.teams.getMembershipForUserInOrg({ org, team_slug: teamSlug, username });
-      // A pending invite is not yet a member; only 'active' membership authorizes.
+      // A pending invite is not yet a member.
       return data.state === 'active';
     } catch (error) {
-      // 404 = not a member. Any other error (403 = the token lacks org-read scope, network, …) can't
-      // be answered — surface it (the caller's gate wrapper warns and fails closed) rather than
-      // silently reporting "not a member", which is indistinguishable from a real non-member.
-      if (forgeErrorStatus(error) === 404) return false;
+      // 404 = not a member. Any other error can't be answered - surface it rather than report "not a member", which
+      // is indistinguishable from a real non-member.
+      if (forgeErrorStatus(error) === 404) {
+        return false;
+      }
       throw error;
     }
   }
@@ -210,43 +292,39 @@ export class GitHubForge implements Forge {
       issue_number: prNumber,
       per_page: 100,
     });
-    // Prefer a bot-authored match over a human-authored one carrying the same marker: a pre-seeded
-    // marker comment (write access, or the upsert race) must never shadow the bot's real one.
-    // A human-authored match is still returned when it's the only one, so the caller can reject it.
+    // Prefer a bot-authored match so a pre-seeded human marker comment can't shadow the bot's real one. A human
+    // match is still returned when it's the only one, so the caller can reject it.
     let humanMatch: ForgeComment | null = null;
     for await (const response of iterator) {
       for (const comment of response.data) {
-        if (!comment.body?.startsWith(marker)) continue;
-        const found: ForgeComment = {
-          id: comment.id,
-          body: comment.body,
-          user: comment.user ? { login: comment.user.login, type: comment.user.type } : undefined,
-        };
-        if (isBotComment(found)) return found;
+        if (!comment.body?.startsWith(marker)) {
+          continue;
+        }
+        const found = toComment(comment);
+        if (isBotComment(found)) {
+          return found;
+        }
         humanMatch ??= found;
       }
     }
     return humanMatch;
   }
 
-  async createComment(prNumber: number, body: string): Promise<void> {
-    await this.octokit.rest.issues.createComment({ ...this.base, issue_number: prNumber, body });
+  async createComment(prNumber: number, body: string): Promise<ForgeComment> {
+    const { data } = await this.octokit.rest.issues.createComment({ ...this.base, issue_number: prNumber, body });
+    return toComment(data);
   }
 
-  async updateComment(commentId: number, body: string): Promise<void> {
-    await this.octokit.rest.issues.updateComment({ ...this.base, comment_id: commentId, body });
+  async updateComment(commentId: number, body: string): Promise<ForgeComment> {
+    const { data } = await this.octokit.rest.issues.updateComment({ ...this.base, comment_id: commentId, body });
+    return toComment(data);
   }
 
-  async upsertMarkerComment(prNumber: number, marker: string, body: string): Promise<void> {
+  async upsertMarkerComment(prNumber: number, marker: string, body: string): Promise<ForgeComment> {
     const existing = await this.findComment(prNumber, marker);
-    // Only adopt (update in place) a comment the bot itself authored. A human-authored comment
-    // carrying the marker — pre-seeded to win the adoption race — is left alone; the bot posts its
-    // own so its content is authoritative and never laundered through an attacker-owned comment.
-    if (existing && isBotComment(existing)) {
-      await this.updateComment(existing.id, body);
-    } else {
-      await this.createComment(prNumber, body);
-    }
+    return existing && isBotComment(existing)
+      ? this.updateComment(existing.id, body)
+      : this.createComment(prNumber, body);
   }
 
   async listLabelNames(): Promise<string[]> {
@@ -256,7 +334,9 @@ export class GitHubForge implements Forge {
       per_page: 100,
     });
     for await (const response of iterator) {
-      for (const label of response.data) names.push(label.name);
+      for (const label of response.data) {
+        names.push(label.name);
+      }
     }
     return names;
   }
@@ -266,13 +346,36 @@ export class GitHubForge implements Forge {
       await this.octokit.rest.issues.createLabel({ ...this.base, ...label });
       return 'created';
     } catch (error) {
-      if (isAlreadyExistsError(error)) return 'exists';
+      if (isAlreadyExistsError(error)) {
+        return 'exists';
+      }
       throw error;
     }
   }
 
   async setLabels(issueNumber: number, labels: string[]): Promise<void> {
     await this.octokit.rest.issues.setLabels({ ...this.base, issue_number: issueNumber, labels });
+  }
+
+  async listLabelEvents(issueNumber: number): Promise<LabelEvent[]> {
+    const events: LabelEvent[] = [];
+    const iterator = this.octokit.paginate.iterator(this.octokit.rest.issues.listEvents, {
+      ...this.base,
+      issue_number: issueNumber,
+      per_page: 100,
+    });
+    for await (const response of iterator) {
+      for (const event of response.data) {
+        if ((event.event === 'labeled' || event.event === 'unlabeled') && 'label' in event && event.label.name) {
+          events.push({
+            action: event.event,
+            label: event.label.name,
+            actor: event.actor ? { login: event.actor.login, type: event.actor.type } : undefined,
+          });
+        }
+      }
+    }
+    return events;
   }
 
   async setCommitStatus(status: CommitStatus): Promise<void> {
@@ -286,7 +389,9 @@ export class GitHubForge implements Forge {
       for (const r of data) {
         releases.push({ tagName: r.tag_name, draft: r.draft, prerelease: r.prerelease, body: r.body ?? '' });
       }
-      if (data.length < 100) break;
+      if (data.length < 100) {
+        break;
+      }
     }
     return releases;
   }
@@ -327,7 +432,6 @@ export class GitHubForge implements Forge {
   }
 }
 
-/** Construct a GitHub-backed {@link Forge} for `owner`/`repo`, authenticated with `token`. */
 export function createGitHubForge({ token, owner, repo }: { token: string; owner: string; repo: string }): Forge {
   return new GitHubForge(new Octokit({ auth: token }), owner, repo);
 }

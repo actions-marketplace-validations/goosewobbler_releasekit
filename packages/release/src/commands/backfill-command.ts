@@ -1,19 +1,23 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { VersionOutput } from '@releasekit/core';
-import { EXIT_CODES, error, info, success, warn } from '@releasekit/core';
+import { EXIT_CODES, error, info, isValidVersion, matchesPackageName, success, warn } from '@releasekit/core';
 import type { Config as VersionConfig } from '@releasekit/version';
 import { Command } from 'commander';
-import semver from 'semver';
 import { decideReleaseUpdate, editReleaseBody, getReleaseInfo, withMarker } from '../backfill/github-release.js';
 import { reconstructChangelogs } from '../backfill/reconstruct.js';
 import { normalizeRepoUrl } from '../backfill/repo-url.js';
 
-/** A single package to backfill: its name, the directory its commits are scoped to, and repo URL. */
 interface BackfillTarget {
   packageName: string;
   pkgPath: string;
   repoUrl: string | null;
+}
+
+// Minimal shape we consume: the version package's built types resolve loosely through re-exports.
+interface Workspace {
+  root: string;
+  packages: Array<{ dir: string; packageJson: { name: string; repository?: unknown } }>;
 }
 
 function readPackageJson(pkgPath: string): { name?: string; repoUrl?: string } {
@@ -22,8 +26,8 @@ function readPackageJson(pkgPath: string): { name?: string; repoUrl?: string } {
   try {
     raw = fs.readFileSync(file, 'utf-8');
   } catch (err) {
-    // A missing package.json is expected — the user can pass --package. Anything else (permissions,
-    // I/O) is surfaced so a found-but-unreadable file isn't mistaken for "no package.json".
+    // A missing package.json is expected (the user can pass --package); surface anything else so an unreadable file
+    // isn't mistaken for a missing one.
     if ((err as { code?: string }).code !== 'ENOENT') {
       warn(`Could not read ${file}: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -38,13 +42,6 @@ function readPackageJson(pkgPath: string): { name?: string; repoUrl?: string } {
   }
 }
 
-/**
- * Backfill release notes for already-released versions of one or more packages by reconstructing each
- * version's notes from git history. Renders each version through the notes pipeline and writes the
- * result to per-version files (`notes.releaseNotes.file.dir`), to the matching GitHub release bodies
- * (`--update-releases`), or both. Single package by default; `--all` discovers every workspace
- * package. Dry-run by default. (LLM caching and the Action surface are follow-ups.)
- */
 export function createBackfillCommand(): Command {
   return new Command('backfill')
     .description('Regenerate release notes for already-released versions from git history')
@@ -59,15 +56,13 @@ export function createBackfillCommand(): Command {
     .option('--no-llm', 'Disable LLM (use deterministic, zero-cost backfill)')
     .option('--apply', 'Apply changes (default: dry-run preview)', false)
     .option('-c, --config <path>', 'Config file path')
-    .action(async (options) => {
-      // Validate the bounds up front: reconstructChangelogs feeds them straight to semver.lt/gt,
-      // whose SemVer constructor throws a bare TypeError on non-semver input — turn that into a
-      // clean CLI error before any work starts.
+    .action(async (options, command: Command) => {
+      // reconstructChangelogs feeds these to versionLt/versionGt, which throw a bare TypeError on non-semver input.
       for (const [flag, value] of [
         ['--from', options.from],
         ['--to', options.to],
       ] as const) {
-        if (value !== undefined && semver.valid(value) === null) {
+        if (value !== undefined && !isValidVersion(value)) {
           error(`${flag} must be a valid semver version (got "${value}").`);
           process.exit(EXIT_CODES.GENERAL_ERROR);
         }
@@ -77,7 +72,7 @@ export function createBackfillCommand(): Command {
         process.exit(EXIT_CODES.GENERAL_ERROR);
       }
 
-      const { loadConfig: loadVersionConfig } = await import('@releasekit/version');
+      const { loadConfig: loadVersionConfig, isGroupMode, resolveCommitScope } = await import('@releasekit/version');
       const {
         versionOutputToChangelogInput,
         runPipeline,
@@ -89,9 +84,9 @@ export function createBackfillCommand(): Command {
       const updateReleases: boolean = options.updateReleases === true;
       const onlyMissing: boolean = options.onlyMissing === true;
       const notesConfig = loadNotesConfig(cwd, options.config);
-      const publishConfig = loadPublishConfig(cwd, options.config);
-      const releaseNotesEnabled = notesConfig.releaseNotes !== false && notesConfig.releaseNotes !== undefined;
-      const dir = releaseNotesEnabled ? notesConfig.releaseNotes?.file?.dir : undefined;
+      const publishConfig = loadPublishConfig({ cwd, configPath: options.config });
+      const releaseNotes = notesConfig.releaseNotes === false ? undefined : notesConfig.releaseNotes;
+      const dir = releaseNotes?.file?.dir;
       if (!dir && !updateReleases) {
         error(
           'Backfill needs an output: pass --update-releases to update GitHub release bodies, or set ' +
@@ -99,7 +94,7 @@ export function createBackfillCommand(): Command {
         );
         process.exit(EXIT_CODES.GENERAL_ERROR);
       }
-      if (updateReleases && !releaseNotesEnabled) {
+      if (updateReleases && !releaseNotes) {
         error('--update-releases needs notes.releaseNotes enabled in your config to render the bodies.');
         process.exit(EXIT_CODES.GENERAL_ERROR);
       }
@@ -117,7 +112,27 @@ export function createBackfillCommand(): Command {
       const force = options.force === true;
       const noLlm = options.llm === false;
 
-      const targets = await resolveTargets(options, cwd, versionConfig);
+      // A synced release's notes read the package's whole directory, nested packages included, so only --all needs
+      // discovery then.
+      const workspace = options.all || !versionConfig.sync ? await discoverWorkspace(options.config) : undefined;
+      const pathGiven = command.getOptionValueSource('path') !== 'default';
+      const targets = resolveTargets(options, pathGiven, cwd, versionConfig, workspace);
+      // Discovery applies the private filter and version.packages, so these are the packages that release on their own.
+      const releasableDirs = workspace?.packages.map((p) => p.dir) ?? [];
+      const commitScopeFor = (target: BackfillTarget): string[] | undefined => {
+        if (versionConfig.sync || !workspace) {
+          return undefined;
+        }
+        const { scope, pathsError } = resolveCommitScope(target.pkgPath, versionConfig, {
+          repoRoot: workspace.root,
+          releasableDirs,
+          ignorePaths: isGroupMode(versionConfig),
+        });
+        if (pathsError) {
+          warn(`Reading ${target.packageName}'s commits without a native manifest: ${pathsError.message}`);
+        }
+        return scope;
+      };
 
       let totalReleaseCount = 0;
       const releasesByTarget: Array<{
@@ -125,15 +140,17 @@ export function createBackfillCommand(): Command {
         reconstructed: Awaited<ReturnType<typeof reconstructChangelogs>>;
       }> = [];
 
-      // Scan all targets to count total releases and estimate cost upfront
+      // A first pass so the LLM cost estimate covers every target.
       for (const target of targets) {
         const reconstructed = await reconstructChangelogs({
           packageName: target.packageName,
           pkgPath: target.pkgPath,
+          preset: versionConfig.preset,
+          commitScope: commitScopeFor(target),
           repoUrl: target.repoUrl,
-          versionPrefix: versionConfig?.versionPrefix,
-          tagTemplate: versionConfig?.tagTemplate,
-          packageSpecificTags: versionConfig?.packageSpecificTags,
+          versionPrefix: versionConfig.versionPrefix,
+          tagTemplate: versionConfig.tagTemplate,
+          packageSpecificTags: versionConfig.packageSpecificTags,
           from: options.from,
           to: options.to,
         });
@@ -146,10 +163,9 @@ export function createBackfillCommand(): Command {
         }
       }
 
-      // Estimate and warn about LLM cost if not in --no-llm mode and LLM is enabled
-      const llmEnabled = !noLlm && notesConfig.releaseNotes?.llm;
+      const llmEnabled = !noLlm && releaseNotes?.llm;
       if (llmEnabled && totalReleaseCount > 0) {
-        const llmConfig = notesConfig.releaseNotes?.llm;
+        const llmConfig = releaseNotes?.llm;
         const enabledTasks = countEnabledLlmTasks(llmConfig?.tasks);
         warn(
           `Estimated cost: ~${totalReleaseCount} release(s) × ${enabledTasks} LLM task(s). ` +
@@ -157,16 +173,15 @@ export function createBackfillCommand(): Command {
         );
       }
 
-      // Handle case where no releases were found across all targets
       if (releasesByTarget.length === 0) {
         info(`No matching tags found across ${targets.length} target(s).`);
         return;
       }
 
       for (const { target, reconstructed } of releasesByTarget) {
-        // Check skipPackages before rendering to avoid unnecessary LLM calls for excluded packages.
+        // Before rendering, to avoid LLM calls for excluded packages.
         const skipPackages = publishConfig.githubRelease?.skipPackages ?? [];
-        const isSkipped = updateReleases && skipPackages.includes(target.packageName);
+        const isSkipped = updateReleases && skipPackages.some((name) => matchesPackageName(name, target.packageName));
         if (isSkipped && !dir) {
           warn(`  Skipping all releases for ${target.packageName} (in githubRelease.skipPackages)`);
           const skippedInSkipPackages = reconstructed.length;
@@ -183,27 +198,22 @@ export function createBackfillCommand(): Command {
         const versionOutput: VersionOutput = { dryRun, updates: [], changelogs, tags: [] };
         const input = versionOutputToChangelogInput(versionOutput);
 
-        // versionOutputToChangelogInput stamps every version with today's date (correct for a live
-        // release, wrong for a historical one). Replace it with each tag's real commit date where git
-        // could resolve it; `input.packages` aligns 1:1 and in order with `reconstructed`.
+        // versionOutputToChangelogInput stamps today's date, wrong for a historical release, so use each tag's commit
+        // date. `input.packages` aligns 1:1, in order, with `reconstructed`.
         for (let i = 0; i < input.packages.length; i++) {
           const date = reconstructed[i]?.date;
           const pkg = input.packages[i];
-          if (date && pkg) pkg.date = date;
+          if (date && pkg) {
+            pkg.date = date;
+          }
         }
 
-        // Override LLM config if --no-llm is set
         const adjustedNotesConfig = noLlm
-          ? { ...notesConfig, releaseNotes: { ...notesConfig.releaseNotes, llm: undefined } }
+          ? { ...notesConfig, releaseNotes: { ...releaseNotes, llm: undefined } }
           : notesConfig;
 
-        // Render one version per pipeline call (single context each). The pipeline's nesting decision
-        // (`detectMonorepo(cwd).isMonorepo || contexts.length > 1`) then matches the live release
-        // pipeline, which also renders one package per run. Passing all versions at once would make
-        // `contexts.length > 1` force nesting, so a non-monorepo backfill of 2+ versions would write to
-        // <dir>/<package>/<version>.md while live releases write to <dir>/<version>.md.
-        // Backfill is release-notes only — never touch the cumulative changelog. `input.packages` aligns
-        // 1:1 (and in order) with `reconstructed`, so `reconstructed[i].tag` names the release to edit.
+        // One version per pipeline call: several contexts would force nested output (<dir>/<package>/<version>.md)
+        // where a live non-monorepo release writes <dir>/<version>.md. Release notes only - never the changelog.
         const writtenFiles: string[] = [];
         const renderedBodies: string[] = [];
         for (const pkg of input.packages) {
@@ -251,7 +261,9 @@ export function createBackfillCommand(): Command {
             for (let i = 0; i < reconstructed.length; i++) {
               const tag = reconstructed[i]?.tag;
               const body = renderedBodies[i];
-              if (!tag) continue;
+              if (!tag) {
+                continue;
+              }
               if (!body) {
                 warn(`  ${tag}: no notes rendered, skipping release update`);
                 continue;
@@ -309,63 +321,86 @@ export function createBackfillCommand(): Command {
     });
 }
 
-/** Count the number of enabled LLM tasks (summarize, enhance, categorize, releaseNotes). */
 function countEnabledLlmTasks(tasks?: {
   summarize?: boolean;
   enhance?: boolean;
   categorize?: boolean;
   releaseNotes?: boolean;
 }): number {
-  if (!tasks) return 4; // All tasks enabled by default
+  if (!tasks) {
+    return 4; // All tasks enabled by default
+  }
   const allTaskKeys = ['summarize', 'enhance', 'categorize', 'releaseNotes'] as const;
   return allTaskKeys.filter((k) => tasks[k] !== false).length;
 }
 
-/**
- * Resolve the set of packages to backfill: every workspace package under `--all`, or a single package
- * from `--package`/`--path` (falling back to the package.json name at `--path`). Exits with a clean
- * error when discovery fails or a single package's name can't be determined.
- *
- * `--all` reuses the version stage's discovery (`VersionEngine.getWorkspacePackages`), so it finds the
- * same packages a live release would — npm/JS plus pure-Cargo crates, scoped by `config.packages` —
- * rather than just package.json workspaces. (pub-only packages aren't discovered there either; pass
- * those via `--package`.)
- */
-async function resolveTargets(
+async function discoverWorkspace(configPath: string | undefined): Promise<Workspace> {
+  const { loadWorkspace } = await import('@releasekit/version');
+  try {
+    const { root, releasable } = loadWorkspace({ cwd: process.cwd(), configPath });
+    return { root, packages: releasable };
+  } catch (err) {
+    error(`Could not discover workspace packages: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(EXIT_CODES.GENERAL_ERROR);
+  }
+}
+
+/** `--all` targets the packages a live release would version, as discovered by the version stage. */
+function resolveTargets(
   options: { all?: boolean; package?: string; path: string },
+  pathGiven: boolean,
   cwd: string,
   versionConfig: VersionConfig,
-): Promise<BackfillTarget[]> {
+  workspace: Workspace | undefined,
+): BackfillTarget[] {
+  const packages = workspace?.packages ?? [];
   if (options.all) {
-    const { VersionEngine } = await import('@releasekit/version');
-    // Minimal shape we consume — the version package's built types resolve loosely through re-exports.
-    let packages: Array<{ dir: string; packageJson: { name: string; repository?: unknown } }>;
-    try {
-      ({ packages } = await new VersionEngine(versionConfig).getWorkspacePackages());
-    } catch (err) {
-      error(`Could not discover workspace packages: ${err instanceof Error ? err.message : String(err)}`);
-      process.exit(EXIT_CODES.GENERAL_ERROR);
-    }
-    const targets = packages
-      .filter((p) => Boolean(p.packageJson.name))
-      .map((p) => ({
-        packageName: p.packageJson.name,
-        pkgPath: p.dir,
-        repoUrl: normalizeRepoUrl((p.packageJson as { repository?: unknown }).repository) ?? null,
-      }));
-    if (targets.length === 0) {
+    const namedPackages = packages.filter((p) => Boolean(p.packageJson.name));
+    if (namedPackages.length === 0) {
       error('No workspace packages with a name were found to backfill.');
       process.exit(EXIT_CODES.GENERAL_ERROR);
     }
-    return targets;
+    if (!versionConfig.packageSpecificTags && workspace) {
+      if (versionConfig.sync) {
+        return [syncTarget(versionConfig, workspace)];
+      }
+      if (namedPackages.length > 1) {
+        error(
+          `--all can't backfill ${namedPackages.map((p) => p.packageJson.name).join(', ')} separately: they share one tag ` +
+            "series, so each release holds one package's notes. Backfill the package they should show with --package or --path.",
+        );
+        process.exit(EXIT_CODES.GENERAL_ERROR);
+      }
+    }
+    return namedPackages.map((p) => ({
+      packageName: p.packageJson.name,
+      pkgPath: p.dir,
+      repoUrl: normalizeRepoUrl(p.packageJson.repository) ?? null,
+    }));
   }
 
-  const pkgPath = path.resolve(cwd, options.path);
-  const pkgJson = readPackageJson(pkgPath);
+  const named =
+    pathGiven || !options.package ? undefined : packages.find((p) => p.packageJson.name === options.package);
+  const pathDir = path.resolve(cwd, options.path);
+  const pkgPath = named?.dir ?? pathDir;
+  // Read at --path, usually the root, so a package without its own `repository` keeps the repo URL.
+  const pkgJson = readPackageJson(pathDir);
   const packageName = options.package ?? pkgJson.name;
   if (!packageName) {
     error('Could not determine the package name. Pass --package, or run in a directory with a package.json.');
     process.exit(EXIT_CODES.GENERAL_ERROR);
   }
   return [{ packageName, pkgPath, repoUrl: pkgJson.repoUrl ?? null }];
+}
+
+/** Mirrors how a sync release names its single changelog and finds its repo URL. */
+function syncTarget(versionConfig: VersionConfig, workspace: Workspace): BackfillTarget {
+  const mainPkg = versionConfig.mainPackage
+    ? workspace.packages.find((p) => p.packageJson.name === versionConfig.mainPackage)
+    : undefined;
+  const repoUrlDirs = mainPkg
+    ? [mainPkg.dir]
+    : [workspace.root, versionConfig.mainPackage ? undefined : workspace.packages[0]?.dir];
+  const repoUrl = repoUrlDirs.map((dir) => dir && readPackageJson(dir).repoUrl).find(Boolean) ?? null;
+  return { packageName: mainPkg?.packageJson.name ?? 'monorepo', pkgPath: workspace.root, repoUrl };
 }

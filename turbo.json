@@ -1,12 +1,16 @@
 {
   "$schema": "https://turbo.build/schema.json",
   "ui": "tui",
+  "agentGuidance": false,
   "remoteCache": {
     "enabled": true
   },
   "globalEnv": [
     "TURBO_TOKEN",
     "TURBO_TEAM"
+  ],
+  "globalPassThroughEnv": [
+    "PNPM_HOME"
   ],
   "tasks": {
     "build": {

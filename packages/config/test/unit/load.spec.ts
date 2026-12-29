@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConfigError } from '../../src/errors.js';
 import {
+  configuredGitHubRelease,
   loadCIConfig,
   loadConfig,
   loadGitConfig,
@@ -9,6 +10,7 @@ import {
   loadPublishConfig,
   loadVersionConfig,
 } from '../../src/load.js';
+import { PublishConfigSchema, ReleaseKitConfigSchema } from '../../src/schema.js';
 
 vi.mock('node:fs', () => ({
   existsSync: vi.fn(),
@@ -37,13 +39,13 @@ describe('loadConfig', () => {
     mockedFs.readFileSync.mockReturnValue(
       JSON.stringify({
         git: { remote: 'origin', branch: 'main' },
-        version: { preset: 'conventional' },
+        version: { preset: 'angular' },
       }),
     );
 
     const result = loadConfig();
     expect(result.git?.remote).toBe('origin');
-    expect(result.version?.preset).toBe('conventional');
+    expect(result.version?.preset).toBe('angular');
   });
 
   it('should accept a custom cwd', () => {
@@ -76,18 +78,148 @@ describe('loadConfig', () => {
     expect(() => loadConfig()).toThrow(ConfigError);
   });
 
-  it('should throw a migration error for the removed notes.releaseNotes.mode', () => {
-    mockedFs.existsSync.mockReturnValue(true);
-    mockedFs.readFileSync.mockReturnValue(JSON.stringify({ notes: { releaseNotes: { mode: 'versioned' } } }));
+  it.each(['nonsense', 'conventional', 'conventional-commits'])(
+    'should throw a ConfigError listing the supported presets for preset "%s"',
+    (preset) => {
+      mockedFs.existsSync.mockReturnValue(true);
+      mockedFs.readFileSync.mockReturnValue(JSON.stringify({ version: { preset } }));
 
-    expect(() => loadConfig()).toThrow(/notes\.releaseNotes no longer supports mode/);
+      expect(() => loadConfig()).toThrow(ConfigError);
+      expect(() => loadConfig()).toThrow(/version\.preset:.*"angular".*"conventionalcommits"/);
+    },
+  );
+
+  it('should reject packageSpecificTags with a tagTemplate that has no ${packageName}', () => {
+    mockedFs.existsSync.mockReturnValue(true);
+    mockedFs.readFileSync.mockReturnValue(
+      JSON.stringify({ version: { packageSpecificTags: true, tagTemplate: '${' + 'prefix}${' + 'version}' } }),
+    );
+
+    expect(() => loadConfig()).toThrow(ConfigError);
+    expect(() => loadConfig()).toThrow(/version\.tagTemplate:.*\$\{packageName\}.*packageSpecificTags/);
+  });
+
+  it('should reject a tagTemplate with text after ${version}', () => {
+    mockedFs.existsSync.mockReturnValue(true);
+    mockedFs.readFileSync.mockReturnValue(
+      JSON.stringify({ version: { tagTemplate: 'release-${' + 'version}-stable' } }),
+    );
+
+    expect(() => loadConfig()).toThrow(/version\.tagTemplate: tagTemplate must end with \$\{version\}/);
+  });
+
+  it('should reject a tagTemplate with a version before ${version}', () => {
+    mockedFs.existsSync.mockReturnValue(true);
+    mockedFs.readFileSync.mockReturnValue(
+      JSON.stringify({ version: { tagTemplate: 'releases/2026.1.0/${' + 'version}' } }),
+    );
+
+    expect(() => loadConfig()).toThrow(/version\.tagTemplate: tagTemplate can't contain a version before/);
+  });
+
+  it('should reject an unknown key, naming its full path', () => {
+    mockedFs.existsSync.mockReturnValue(true);
+    mockedFs.readFileSync.mockReturnValue(JSON.stringify({ ci: { labels: { bogus: 'release:bogus' } } }));
+
+    expect(() => loadConfig()).toThrow(ConfigError);
+    expect(() => loadConfig()).toThrow(/^Config validation errors:\n {2}ci\.labels\.bogus: unknown key$/);
+  });
+
+  it('should report every unknown key, including top-level, union-branch and map-value keys', () => {
+    mockedFs.existsSync.mockReturnValue(true);
+    mockedFs.readFileSync.mockReturnValue(
+      JSON.stringify({
+        typo: true,
+        ci: { prPreview: { enabled: true, stale: true } },
+        notes: { changelog: { mode: 'root', bogus: 1, other: 2 } },
+        version: { sync: false, groups: { core: { packages: ['@scope/*'], sync: 'fixed', extra: 1 } } },
+      }),
+    );
+
+    expect(() => loadConfig()).toThrow(
+      [
+        'Config validation errors:',
+        '  version.groups.core.extra: unknown key',
+        '  notes.changelog.bogus: unknown key',
+        '  notes.changelog.other: unknown key',
+        '  ci.prPreview.stale: unknown key',
+        '  typo: unknown key',
+      ].join('\n'),
+    );
+  });
+
+  it('should accept arbitrary keys in free-form maps', () => {
+    mockedFs.existsSync.mockReturnValue(true);
+    mockedFs.readFileSync.mockReturnValue(
+      JSON.stringify({
+        version: { sync: false, groups: { 'any-name': { packages: ['@scope/*'], sync: 'linked' } } },
+        ci: { scopeLabels: { 'scope:anything': '@scope/*' } },
+      }),
+    );
+
+    const result = loadConfig();
+    expect(result.version?.groups?.['any-name']?.sync).toBe('linked');
+    expect(result.ci?.scopeLabels).toEqual({ 'scope:anything': '@scope/*' });
+  });
+
+  it.each([
+    [
+      'ci.prPreview.refreshAfterRelease',
+      { ci: { prPreview: { refreshAfterRelease: true } } },
+      /renamed to markStaleAfterRelease/,
+    ],
+    ['ci.labels.stable', { ci: { labels: { stable: 'release:stable' } } }, /renamed to ci\.labels\.graduate/],
+    ['ci.skipPatterns', { ci: { skipPatterns: ['chore: release '] } }, /moved to release\.ci\.skipPatterns/],
+    [
+      'ci.standingPr.primaryPackages',
+      { ci: { standingPr: { primaryPackages: ['@scope/app'] } } },
+      /moved to version\.primaryPackages/,
+    ],
+    ['notes.releaseNotes.mode', { notes: { releaseNotes: { mode: 'versioned' } } }, /notes\.changelog\.mode/],
+    [
+      'notes.releaseNotes.llm.prompts.templates',
+      { notes: { releaseNotes: { llm: { provider: 'ollama', model: 'm', prompts: { templates: {} } } } } },
+      /prompts\.instructions/,
+    ],
+    ['version.versionStrategy', { version: { versionStrategy: 'branchPattern' } }, /Conventional Commits/],
+    ['version.baseBranch', { version: { baseBranch: 'main' } }, /moved to git\.branch/],
+    ['version.skipHooks', { version: { skipHooks: true } }, /moved to git\.skipHooks/],
+    ['monorepo.mainPackage', { monorepo: { mainPackage: 'core' } }, /moved to version\.mainPackage/],
+    ['monorepo.mode', { monorepo: { mode: 'packages' } }, /notes\.changelog\.mode/],
+    ['notes.updateStrategy', { notes: { updateStrategy: 'prepend' } }, /changelogs always prepend/],
+  ])('should name the replacement for the removed %s', (key, config, guidance) => {
+    mockedFs.existsSync.mockReturnValue(true);
+    mockedFs.readFileSync.mockReturnValue(JSON.stringify(config));
+
+    expect(() => loadConfig()).toThrow(`Config validation errors:\n  ${key}: `);
+    expect(() => loadConfig()).toThrow(guidance);
+  });
+
+  it('should report a removed key together with the other errors', () => {
+    mockedFs.existsSync.mockReturnValue(true);
+    mockedFs.readFileSync.mockReturnValue(JSON.stringify({ monorepo: { mode: 'packages' }, ci: { labls: {} } }));
+
+    expect(() => loadConfig()).toThrow(
+      [
+        'Config validation errors:',
+        '  monorepo.mode: removed - changelog aggregation is set by notes.changelog.mode',
+        '  ci.labls: unknown key',
+      ].join('\n'),
+    );
   });
 
   it('should throw a migration error when notes.releaseNotes.file is a string', () => {
     mockedFs.existsSync.mockReturnValue(true);
     mockedFs.readFileSync.mockReturnValue(JSON.stringify({ notes: { releaseNotes: { file: 'RELEASE_NOTES.md' } } }));
 
-    expect(() => loadConfig()).toThrow(/file \(string\)/);
+    expect(() => loadConfig()).toThrow(/notes\.releaseNotes\.file: the string form was removed/);
+  });
+
+  it('should keep the type error when notes.releaseNotes.file is not a string or object', () => {
+    mockedFs.existsSync.mockReturnValue(true);
+    mockedFs.readFileSync.mockReturnValue(JSON.stringify({ notes: { releaseNotes: { file: false } } }));
+
+    expect(() => loadConfig()).toThrow('notes.releaseNotes.file: Invalid input: expected object, received boolean');
   });
 
   it('should accept the new notes.releaseNotes.file object shape', () => {
@@ -99,32 +231,38 @@ describe('loadConfig', () => {
     expect(() => loadConfig()).not.toThrow();
   });
 
-  it('should throw a migration error for removed version fields', () => {
+  it('should reject notes.releaseNotes.file with the standing-PR strategy', () => {
     mockedFs.existsSync.mockReturnValue(true);
-    mockedFs.readFileSync.mockReturnValue(JSON.stringify({ version: { versionStrategy: 'branchPattern' } }));
+    mockedFs.readFileSync.mockReturnValue(
+      JSON.stringify({
+        ci: { releaseStrategy: 'standing-pr' },
+        notes: { releaseNotes: { file: { dir: 'release-notes' } } },
+      }),
+    );
 
-    expect(() => loadConfig()).toThrow(/version no longer supports/);
+    expect(() => loadConfig()).toThrow(
+      [
+        'Config validation errors:',
+        '  notes.releaseNotes.file: not supported with ci.releaseStrategy "standing-pr"; release notes go to the GitHub release only',
+      ].join('\n'),
+    );
+
+    mockedFs.readFileSync.mockReturnValue(
+      JSON.stringify({
+        ci: { releaseStrategy: 'direct' },
+        notes: { releaseNotes: { file: { dir: 'release-notes' } } },
+      }),
+    );
+    expect(loadConfig()).toMatchObject({ notes: { releaseNotes: { file: { dir: 'release-notes' } } } });
   });
 
-  it('should throw a migration error for removed ci fields', () => {
+  it('should read version.primaryPackages, defaulting to none', () => {
     mockedFs.existsSync.mockReturnValue(true);
-    mockedFs.readFileSync.mockReturnValue(JSON.stringify({ ci: { skipPatterns: ['chore: release '] } }));
+    mockedFs.readFileSync.mockReturnValue(JSON.stringify({ version: { primaryPackages: ['@scope/app'] } }));
+    expect(loadConfig().version?.primaryPackages).toEqual(['@scope/app']);
 
-    expect(() => loadConfig()).toThrow(/ci no longer supports/);
-  });
-
-  it('should throw a migration error for the removed monorepo.mainPackage', () => {
-    mockedFs.existsSync.mockReturnValue(true);
-    mockedFs.readFileSync.mockReturnValue(JSON.stringify({ monorepo: { mainPackage: 'core' } }));
-
-    expect(() => loadConfig()).toThrow(/monorepo\.mainPackage was removed/);
-  });
-
-  it('should throw a migration error for the removed monorepo.mode', () => {
-    mockedFs.existsSync.mockReturnValue(true);
-    mockedFs.readFileSync.mockReturnValue(JSON.stringify({ monorepo: { mode: 'packages' } }));
-
-    expect(() => loadConfig()).toThrow(/monorepo\.mode was removed/);
+    mockedFs.readFileSync.mockReturnValue(JSON.stringify({ version: {} }));
+    expect(loadConfig().version?.primaryPackages).toEqual([]);
   });
 
   it('should parse JSONC with comments', () => {
@@ -175,6 +313,54 @@ describe('loadConfig', () => {
     const result = loadConfig();
     expect(result.git?.remote).toBe('test-origin');
   });
+
+  describe('validation errors', () => {
+    function mockConfig(config: unknown): void {
+      mockedFs.existsSync.mockReturnValue(true);
+      mockedFs.readFileSync.mockReturnValue(JSON.stringify(config));
+    }
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it('should report the nested failure inside a false-or-object union', () => {
+      mockConfig({ notes: { releaseNotes: { llm: { provider: 'openai-compatible', model: 'local' } } } });
+
+      expect(() => loadConfig()).toThrow(
+        'Config validation errors:\n  notes.releaseNotes.llm.baseURL: baseURL is required when provider is "openai-compatible".',
+      );
+    });
+
+    it('should keep the union-level error when no branch matches the value type', () => {
+      mockConfig({ notes: { releaseNotes: true } });
+
+      expect(() => loadConfig()).toThrow('Config validation errors:\n  notes.releaseNotes: Invalid input');
+    });
+
+    it('should name the unset {env:} variable a required field came from', () => {
+      vi.stubEnv('LLM_PROVIDER', undefined);
+      mockConfig({ notes: { releaseNotes: { llm: { provider: '{env:LLM_PROVIDER}', model: 'm' } } } });
+
+      expect(() => loadConfig()).toThrow(
+        'Config validation errors:\n  notes.releaseNotes.llm.provider: {env:LLM_PROVIDER} is not set',
+      );
+    });
+
+    it('should report a misspelled key as unknown even when its value is an unset {env:} variable', () => {
+      vi.stubEnv('OPENAI_KEY', undefined);
+      mockConfig({ notes: { releaseNotes: { llm: { provider: 'openai', model: 'm', apiKye: '{env:OPENAI_KEY}' } } } });
+
+      expect(() => loadConfig()).toThrow('Config validation errors:\n  notes.releaseNotes.llm.apiKye: unknown key');
+    });
+
+    it('should load with llm.model from an unset {env:} variable', () => {
+      vi.stubEnv('OLLAMA_MODEL', undefined);
+      mockConfig({ notes: { releaseNotes: { llm: { provider: 'ollama', model: '{env:OLLAMA_MODEL}' } } } });
+
+      expect(loadConfig().notes?.releaseNotes).toMatchObject({ llm: { provider: 'ollama', model: undefined } });
+    });
+  });
 });
 
 describe('loadVersionConfig', () => {
@@ -186,12 +372,12 @@ describe('loadVersionConfig', () => {
     mockedFs.existsSync.mockReturnValue(true);
     mockedFs.readFileSync.mockReturnValue(
       JSON.stringify({
-        version: { preset: 'conventional', sync: false },
+        version: { preset: 'angular', sync: false },
       }),
     );
 
     const result = loadVersionConfig();
-    expect(result?.preset).toBe('conventional');
+    expect(result?.preset).toBe('angular');
     expect(result?.sync).toBe(false);
   });
 
@@ -225,12 +411,23 @@ describe('loadPublishConfig', () => {
     expect(result?.npm.access).toBe('public');
   });
 
-  it('should return undefined when no publish config', () => {
+  it.each([
+    ['no publish block', {}],
+    ['an empty publish block', { publish: {} }],
+  ])('should apply the schema defaults with %s', (_label, config) => {
     mockedFs.existsSync.mockReturnValue(true);
-    mockedFs.readFileSync.mockReturnValue('{}');
+    mockedFs.readFileSync.mockReturnValue(JSON.stringify(config));
+
+    expect(loadPublishConfig()).toEqual({ ...PublishConfigSchema.parse({}), git: undefined });
+  });
+
+  it('should inherit the top-level git config without a publish block', () => {
+    mockedFs.existsSync.mockReturnValue(true);
+    mockedFs.readFileSync.mockReturnValue(JSON.stringify({ git: { push: false, remote: 'upstream' } }));
 
     const result = loadPublishConfig();
-    expect(result).toBeUndefined();
+    expect(result.git?.push).toBe(false);
+    expect(result.git?.remote).toBe('upstream');
   });
 
   it('should merge top-level git config with publish git config', () => {
@@ -272,8 +469,6 @@ describe('loadPublishConfig', () => {
       }),
     );
 
-    // The publish.git block doesn't set push, so it must inherit the top-level git.push: false —
-    // not be silently flipped back to true by a default.
     const result = loadPublishConfig();
     expect(result?.git?.push).toBe(false);
   });
@@ -317,6 +512,18 @@ describe('loadPublishConfig', () => {
 
     const result = loadPublishConfig();
     expect(result?.git?.skipHooks).toBe(false);
+  });
+
+  it('should allow publish git to override top-level formatCommand', () => {
+    mockedFs.existsSync.mockReturnValue(true);
+    mockedFs.readFileSync.mockReturnValue(
+      JSON.stringify({
+        git: { formatCommand: 'biome format --write' },
+        publish: { git: { formatCommand: 'prettier --write' } },
+      }),
+    );
+
+    expect(loadPublishConfig().git?.formatCommand).toBe('prettier --write');
   });
 });
 
@@ -388,7 +595,7 @@ describe('loadCIConfig', () => {
     );
 
     const result = loadCIConfig();
-    expect(result?.prPreview).toEqual({ enabled: false, refreshAfterRelease: false });
+    expect(result?.prPreview).toEqual({ enabled: false, markStaleAfterRelease: false });
   });
 
   it('should return undefined when no CI config', () => {
@@ -397,5 +604,30 @@ describe('loadCIConfig', () => {
 
     const result = loadCIConfig();
     expect(result).toBeUndefined();
+  });
+});
+
+describe('configuredGitHubRelease', () => {
+  it('should return the default settings for an empty config', () => {
+    expect(configuredGitHubRelease({})).toEqual(PublishConfigSchema.parse({}).githubRelease);
+  });
+
+  it('should return the configured settings when the release publishes', () => {
+    const config = ReleaseKitConfigSchema.parse({
+      publish: { githubRelease: { perPackage: false } },
+      release: { steps: ['publish'] },
+    });
+
+    expect(configuredGitHubRelease(config)).toMatchObject({ enabled: true, perPackage: false });
+  });
+
+  it.each([
+    ['GitHub releases are disabled', { publish: { githubRelease: { enabled: false } } }],
+    ['GitHub releases have no body', { publish: { githubRelease: { body: 'none' } } }],
+    ['GitHub writes the release bodies', { publish: { githubRelease: { body: 'generated' } } }],
+    ['the release has no publish step', { release: { steps: ['notes'] } }],
+    ['CI turns GitHub releases off', { release: { ci: { githubRelease: false } } }],
+  ])('should return undefined when %s', (_reason, config) => {
+    expect(configuredGitHubRelease(ReleaseKitConfigSchema.parse(config))).toBeUndefined();
   });
 });

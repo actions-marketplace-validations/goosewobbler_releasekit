@@ -2,12 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import * as TOML from 'smol-toml';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getCargoInfo, isCargoToml, updateCargoVersion } from '../../../src/cargo/cargoHandler.js';
+import { getCargoInfo, isCargoToml, isVersionedCrate, updateCargoVersion } from '../../../src/cargo/cargoHandler.js';
+import { recordCargoBump } from '../../../src/cargo/cargoLock.js';
 import * as jsonOutput from '../../../src/utils/jsonOutput.js';
 import * as logging from '../../../src/utils/logging.js';
 
-// Mock dependencies
 vi.mock('node:fs');
+vi.mock('../../../src/cargo/cargoLock.js');
 vi.mock('../../../src/utils/jsonOutput.js');
 vi.mock('../../../src/utils/logging.js');
 vi.mock('smol-toml', () => ({
@@ -18,7 +19,6 @@ vi.mock('@releasekit/config', () => ({
   isCargoToml: vi.fn((filePath: string) => path.basename(filePath) === 'Cargo.toml'),
 }));
 
-// Import mocked modules
 import { parseCargoToml } from '@releasekit/config';
 
 describe('Cargo Handler', () => {
@@ -38,7 +38,7 @@ describe('Cargo Handler', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(fs.existsSync, { partial: true }).mockReturnValue(true);
-    // Return a fresh deep copy each test to avoid mutation side effects
+    // Fresh copy each test: updateCargoVersion mutates it.
     vi.mocked(parseCargoToml, { partial: true }).mockReturnValue({
       ...mockCargoTemplate,
       package: { ...mockCargoTemplate.package },
@@ -59,7 +59,7 @@ describe('Cargo Handler', () => {
     it('should return false for non-Cargo.toml files', () => {
       expect(isCargoToml('package.json')).toBe(false);
       expect(isCargoToml('/path/to/file.txt')).toBe(false);
-      expect(isCargoToml('cargo.toml')).toBe(false); // Lowercase
+      expect(isCargoToml('cargo.toml')).toBe(false);
     });
   });
 
@@ -68,7 +68,7 @@ describe('Cargo Handler', () => {
       const cargoInfo = getCargoInfo(mockCargoPath);
 
       expect(fs.existsSync).toHaveBeenCalledWith(mockCargoPath);
-      expect(parseCargoToml).toHaveBeenCalledWith(mockCargoPath);
+      expect(parseCargoToml).toHaveBeenCalledWith(mockCargoPath, undefined);
 
       expect(cargoInfo).toEqual({
         name: 'test-package',
@@ -109,47 +109,50 @@ describe('Cargo Handler', () => {
     });
   });
 
+  describe('isVersionedCrate', () => {
+    it('should fail on an unparseable Cargo.toml, naming the file', () => {
+      vi.mocked(parseCargoToml, { partial: true }).mockImplementation(() => {
+        throw new Error('Invalid TOML document');
+      });
+      expect(() => isVersionedCrate(mockCargoPath)).toThrow(`Cannot parse ${mockCargoPath}: Invalid TOML document`);
+    });
+  });
+
   describe('updateCargoVersion', () => {
     it('should update the version in Cargo.toml', () => {
       vi.mocked(jsonOutput.addPackageUpdate, { partial: true }).mockImplementation(() => {});
 
       updateCargoVersion(mockCargoPath, '2.0.0');
 
-      // Verify that parseCargoToml was called
       expect(parseCargoToml).toHaveBeenCalledWith(mockCargoPath);
 
-      // Verify TOML.stringify was called with the updated version
       expect(TOML.stringify).toHaveBeenCalledWith(
         expect.objectContaining({
           package: expect.objectContaining({ name: 'test-package', version: '2.0.0' }),
         }),
       );
 
-      // Verify the file was written back
-      expect(fs.writeFileSync).toHaveBeenCalledWith(mockCargoPath, 'mocked stringified TOML');
+      expect(jsonOutput.writeVersionFile).toHaveBeenCalledWith(mockCargoPath, 'mocked stringified TOML', false);
 
-      // Verify the update was logged
       expect(logging.log).toHaveBeenCalledWith(expect.stringContaining('Updated Cargo.toml at'), 'success');
 
-      // Verify the update was tracked for JSON output
-      expect(jsonOutput.addPackageUpdate).toHaveBeenCalledWith('test-package', '2.0.0', mockCargoPath);
+      expect(jsonOutput.addPackageUpdate).toHaveBeenCalledWith('test-package', '2.0.0', mockCargoPath, undefined);
     });
 
     it('should not write to disk when dryRun is true', () => {
       vi.mocked(jsonOutput.addPackageUpdate, { partial: true }).mockImplementation(() => {});
 
       updateCargoVersion(mockCargoPath, '2.0.0', true);
-
-      // Should NOT write to the file directly
-      expect(fs.writeFileSync).not.toHaveBeenCalled();
-      // TOML.stringify is still called to compute the content for the pending write
       expect(TOML.stringify).toHaveBeenCalled();
-      // Should record a pending write instead
-      expect(jsonOutput.recordPendingWrite).toHaveBeenCalledWith(mockCargoPath, 'mocked stringified TOML');
+      expect(jsonOutput.writeVersionFile).toHaveBeenCalledWith(mockCargoPath, 'mocked stringified TOML', true);
 
-      // Should still track the update and log
-      expect(jsonOutput.addPackageUpdate).toHaveBeenCalledWith('test-package', '2.0.0', mockCargoPath);
+      expect(jsonOutput.addPackageUpdate).toHaveBeenCalledWith('test-package', '2.0.0', mockCargoPath, undefined);
       expect(logging.log).toHaveBeenCalledWith(expect.stringContaining('[DRY RUN] Would update'), 'success');
+      expect(recordCargoBump).toHaveBeenCalledWith({
+        cargoTomlPath: mockCargoPath,
+        name: 'test-package',
+        version: '2.0.0',
+      });
     });
 
     it('should write to disk when dryRun is false', () => {
@@ -158,8 +161,13 @@ describe('Cargo Handler', () => {
       updateCargoVersion(mockCargoPath, '2.0.0', false);
 
       expect(TOML.stringify).toHaveBeenCalled();
-      expect(fs.writeFileSync).toHaveBeenCalledWith(mockCargoPath, 'mocked stringified TOML');
-      expect(jsonOutput.addPackageUpdate).toHaveBeenCalledWith('test-package', '2.0.0', mockCargoPath);
+      expect(jsonOutput.writeVersionFile).toHaveBeenCalledWith(mockCargoPath, 'mocked stringified TOML', false);
+      expect(jsonOutput.addPackageUpdate).toHaveBeenCalledWith('test-package', '2.0.0', mockCargoPath, undefined);
+      expect(recordCargoBump).toHaveBeenCalledWith({
+        cargoTomlPath: mockCargoPath,
+        name: 'test-package',
+        version: '2.0.0',
+      });
     });
 
     it('should handle errors when updating Cargo.toml', () => {
@@ -170,6 +178,7 @@ describe('Cargo Handler', () => {
       expect(() => updateCargoVersion(mockCargoPath, '2.0.0')).toThrow();
 
       expect(logging.log).toHaveBeenCalledWith(expect.stringContaining('Failed to update Cargo.toml at'), 'error');
+      expect(recordCargoBump).not.toHaveBeenCalled();
     });
 
     it('should throw an error if package name is not found', () => {

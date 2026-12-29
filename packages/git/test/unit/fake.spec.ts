@@ -9,8 +9,8 @@ describe('FakeGit queries', () => {
       headSha: 'deadbeef',
       currentBranch: 'release/next',
       remoteUrls: { origin: 'git@github.com:o/r.git' },
-      commitCounts: { 'v1..HEAD': 3 },
       status: ' M a.ts\n',
+      stagedChanges: false,
     });
 
     expect(await git.isRepository()).toBe(true);
@@ -20,9 +20,8 @@ describe('FakeGit queries', () => {
     expect(await git.currentBranch()).toBe('release/next');
     expect(await git.remoteUrl('origin')).toBe('git@github.com:o/r.git');
     expect(await git.remoteUrl('upstream')).toBeNull();
-    expect(await git.countCommits('v1..HEAD')).toBe(3);
-    expect(await git.countCommits('absent..HEAD')).toBe(0);
     expect(await git.status({ porcelain: true })).toBe(' M a.ts\n');
+    expect(await git.hasStagedChanges()).toBe(false);
   });
 
   it('should default to a repo with main/zeroed-sha and empty/null reads when unseeded', async () => {
@@ -33,6 +32,10 @@ describe('FakeGit queries', () => {
     expect(await git.describeTags()).toBeNull();
     expect(await git.listTags()).toEqual([]);
     expect(await git.status()).toBe('');
+  });
+
+  it('should report staged changes unless seeded otherwise', async () => {
+    expect(await createFakeGit().hasStagedChanges()).toBe(true);
   });
 
   it('should honour an isRepo: false seed', async () => {
@@ -54,10 +57,23 @@ describe('FakeGit queries', () => {
     expect(await git.isAncestor('v1.0.0', 'other')).toBe(false);
   });
 
+  it('should keep only the commits no other given commit descends from', async () => {
+    const git = createFakeGit({ ancestors: { b: ['a'], c: ['a'] } });
+    expect(await git.independent(['a', 'b', 'c'])).toEqual(['b', 'c']);
+    expect(await createFakeGit().independent(['a', 'b'])).toEqual(['a', 'b']);
+  });
+
   it('should resolve isAncestor from a predicate seed', async () => {
     const git = createFakeGit({ ancestors: (ancestor, ref) => ancestor === 'base' && ref === 'tip' });
     expect(await git.isAncestor('base', 'tip')).toBe(true);
     expect(await git.isAncestor('base', 'other')).toBe(false);
+  });
+
+  it('should return seeded merge bases keyed by a...b in either order, null otherwise', async () => {
+    const git = createFakeGit({ mergeBases: { 'HEAD...origin/main': 'base' } });
+    expect(await git.mergeBase('HEAD', 'origin/main')).toBe('base');
+    expect(await git.mergeBase('origin/main', 'HEAD')).toBe('base');
+    expect(await git.mergeBase('HEAD', 'origin/other')).toBeNull();
   });
 
   it('should match log by range, falling back to the * catch-all', async () => {
@@ -71,10 +87,10 @@ describe('FakeGit queries', () => {
     expect(await createFakeGit().log({ range: 'v1..HEAD' })).toBe('');
   });
 
-  it('should return seeded changed paths per commit', async () => {
-    const git = createFakeGit({ diffNames: { sha1: ['a.ts', 'b.ts'] } });
-    expect(await git.diffTreeNames('sha1')).toEqual(['a.ts', 'b.ts']);
-    expect(await git.diffTreeNames('sha2')).toEqual([]);
+  it('should return seeded file contents per ref', async () => {
+    const git = createFakeGit({ files: { 'sha1:a.json': '{}' } });
+    expect(await git.readFileAt('sha1', 'a.json')).toBe('{}');
+    expect(await git.readFileAt('sha2', 'a.json')).toBeNull();
   });
 
   it('should return seeded for-each-ref lines', async () => {
@@ -87,6 +103,12 @@ describe('FakeGit queries', () => {
     expect(await git.remoteBranchExists('origin', 'release/next')).toBe(true);
     expect(await git.remoteBranchExists('origin', 'main')).toBe(false);
     expect(await git.remoteBranchExists('upstream', 'release/next')).toBe(false);
+  });
+
+  it('should report seeded remote tags per remote', async () => {
+    const git = createFakeGit({ remoteTags: { origin: { 'v1.0.0': 'sha1' } } });
+    expect(await git.remoteTags('origin')).toEqual({ 'v1.0.0': 'sha1' });
+    expect(await git.remoteTags('upstream')).toEqual({});
   });
 });
 
@@ -105,8 +127,7 @@ describe('FakeGit mutations', () => {
     expect(git.added).toEqual([['a.ts', 'b.ts']]);
     expect(git.addedAll).toBe(2);
     expect(git.committed).toEqual([{ message: 'chore: release', paths: ['CHANGELOG.md'], skipHooks: true }]);
-    expect(git.fetched).toEqual(['origin']);
-    // Records the create flag, not just the ref.
+    expect(git.fetched).toEqual([{ remote: 'origin', prune: false }]);
     expect(git.checkedOut).toEqual([
       { ref: 'release/next', create: true },
       { ref: 'main', create: false },
@@ -117,7 +138,7 @@ describe('FakeGit mutations', () => {
   it('should record tags and surface a new tag in listTags', async () => {
     const git = createFakeGit({ tags: ['v1.0.0'] });
     await git.tag('v1.1.0', { message: 'release v1.1.0' });
-    await git.tag('v1.0.0'); // already present — not duplicated
+    await git.tag('v1.0.0'); // already present - not duplicated
 
     expect(git.tagged).toEqual([
       { name: 'v1.1.0', message: 'release v1.1.0' },

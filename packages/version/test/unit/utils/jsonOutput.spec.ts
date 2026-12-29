@@ -17,15 +17,15 @@ import {
   setPackageUpdateTag,
   setVersioningStrategy,
   tagPrerequisiteRoles,
+  writeVersionFile,
 } from '../../../src/utils/jsonOutput.js';
 
 vi.mock('node:fs');
 
 describe('JSON Output Utilities', () => {
   beforeEach(() => {
-    // Reset JSON output state before each test
+    // Resets all state. It also turns JSON mode on, so the disabled-mode test imports a fresh module.
     enableJsonOutput(false);
-    // Clear any console mocks
     vi.clearAllMocks();
   });
 
@@ -35,10 +35,8 @@ describe('JSON Output Utilities', () => {
 
   describe('JSON Output Core Functions', () => {
     it('should manage state correctly', () => {
-      // Enable JSON output
       enableJsonOutput(true);
 
-      // Check initial state after enabling
       const initialData = getJsonData();
       expect(initialData.dryRun).toBe(true);
       expect(initialData.updates).toEqual([]);
@@ -46,29 +44,25 @@ describe('JSON Output Utilities', () => {
       expect(initialData.tags).toEqual([]);
       expect(initialData.commitMessage).toBeUndefined();
 
-      // Add data
       addPackageUpdate('test-package', '1.0.0', '/path/to/package.json');
       addTag('v1.0.0');
       setCommitMessage('Release v1.0.0');
-      // (tagPrerequisiteRoles is exercised in its own describe below.)
 
-      // Check data was added
       const updatedData = getJsonData();
       expect(updatedData.updates).toHaveLength(1);
       expect(updatedData.updates[0]).toEqual({
         packageName: 'test-package',
         newVersion: '1.0.0',
         filePath: '/path/to/package.json',
+        files: ['/path/to/package.json'],
         channel: 'stable',
       });
       expect(updatedData.tags).toHaveLength(1);
       expect(updatedData.tags[0]).toBe('v1.0.0');
       expect(updatedData.commitMessage).toBe('Release v1.0.0');
 
-      // Reset by enabling again
       enableJsonOutput(false);
 
-      // Check data was reset
       const resetData = getJsonData();
       expect(resetData.dryRun).toBe(false);
       expect(resetData.updates).toEqual([]);
@@ -82,10 +76,8 @@ describe('JSON Output Utilities', () => {
       addPackageUpdate('test-package', '1.0.0', '/path/to/package.json');
 
       const data1 = getJsonData();
-      // Modify the returned data
       data1.updates = [];
 
-      // The internal data should remain unchanged
       const data2 = getJsonData();
       expect(data2.updates).toHaveLength(1);
     });
@@ -111,24 +103,26 @@ describe('JSON Output Utilities', () => {
         packageName: 'my-monorepo',
         newVersion: '1.0.0',
         filePath: '/path/to/package.json',
+        files: ['/path/to/package.json'],
         channel: 'stable',
         isRoot: true,
       });
-      // isRoot is omitted (not false) so pre-existing consumers see an unchanged shape
+      // isRoot is omitted (not false) so consumers see an unchanged shape.
       expect(data.updates[1]).toEqual({
         packageName: 'test-package',
         newVersion: '1.0.0',
         filePath: '/path/to/packages/a/package.json',
+        files: ['/path/to/packages/a/package.json'],
         channel: 'stable',
       });
     });
 
-    // A hybrid package (one dir, both package.json + a native manifest) is a single package — npm
+    // A hybrid package (one dir, both package.json & a native manifest) is a single package - npm
     // owns its identity. Without dir-keyed dedup the native sibling's write registers a second
     // update under its crate/pub name and the package surfaces twice downstream.
     it('should keep one update per directory for a hybrid, with npm winning regardless of write order', () => {
       enableJsonOutput();
-      // package.json written first (the order every strategy uses), then the Cargo.toml sibling.
+      // package.json first, the order every strategy uses.
       addPackageUpdate('@scope/x-y', '1.1.0', '/ws/packages/x/package.json');
       addPackageUpdate('x-y', '1.1.0', '/ws/packages/x/Cargo.toml');
 
@@ -138,6 +132,7 @@ describe('JSON Output Utilities', () => {
         packageName: '@scope/x-y',
         newVersion: '1.1.0',
         filePath: '/ws/packages/x/package.json',
+        files: ['/ws/packages/x/package.json', '/ws/packages/x/Cargo.toml'],
         channel: 'stable',
       });
     });
@@ -153,6 +148,7 @@ describe('JSON Output Utilities', () => {
         packageName: '@scope/x-y',
         newVersion: '1.1.0',
         filePath: '/ws/packages/x/package.json',
+        files: ['/ws/packages/x/Cargo.toml', '/ws/packages/x/package.json'],
         channel: 'stable',
       });
     });
@@ -167,6 +163,7 @@ describe('JSON Output Utilities', () => {
         packageName: 'pure-crate',
         newVersion: '2.0.0',
         filePath: '/ws/crates/pure/Cargo.toml',
+        files: ['/ws/crates/pure/Cargo.toml'],
         channel: 'stable',
       });
     });
@@ -185,8 +182,7 @@ describe('JSON Output Utilities', () => {
     it('should dedupe a hybrid when manifest paths are not string-identical for the same directory', () => {
       enableJsonOutput();
       addPackageUpdate('@scope/x-y', '1.1.0', '/ws/packages/x/package.json');
-      // Same directory, written via a non-normalized path form — keying on path.dirname alone would
-      // miss this and re-admit the crate-name duplicate; resolving first dedupes it.
+      // Keying on path.dirname alone would miss this non-normalized form and re-admit the crate-name duplicate.
       addPackageUpdate('x-y', '1.1.0', '/ws/packages/./x/Cargo.toml');
 
       const data = getJsonData();
@@ -271,25 +267,43 @@ describe('JSON Output Utilities', () => {
 
       expect(getJsonData().changelogs).toEqual([]);
     });
+  });
 
-    it('should not add data when JSON output is not enabled', () => {
-      // Create a fresh module state by not calling enableJsonOutput
-      // The module-level _jsonOutputMode defaults to false after the beforeEach reset
-      // but enableJsonOutput(false) sets _jsonOutputMode = true, so we need to test differently
+  it('should record and print nothing while JSON output is off', async () => {
+    vi.resetModules();
+    const fresh = await import('../../../src/utils/jsonOutput.js');
+    const initial = fresh.getJsonData();
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
 
-      // enableJsonOutput was called in beforeEach, so JSON mode is active
-      // Test that data accumulates normally
-      addChangelogData({
-        packageName: 'my-package',
-        version: '1.0.0',
-        previousVersion: null,
-        revisionRange: 'HEAD',
-        repoUrl: null,
-        entries: [],
-      });
-
-      expect(getJsonData().changelogs).toHaveLength(1);
+    fresh.recordPendingWrite('/tmp/file', 'content');
+    fresh.setVersioningStrategy('sync');
+    fresh.addPackageUpdate('my-package', '1.0.0', 'package.json');
+    fresh.setPackageUpdateTag('my-package', 'v1.0.0');
+    fresh.setPackageUpdateGroup('my-package', 'group');
+    fresh.setPackageUpdateAction('my-package', 'release', 'reason');
+    fresh.setPackageUpdatePreviousVersion('my-package', '0.9.0');
+    fresh.setAllPackageUpdateActions('release', 'reason');
+    fresh.setAllPackageUpdatePreviousVersions('0.9.0');
+    fresh.tagPrerequisiteRoles(['my-package'], { dep: ['my-package'] });
+    fresh.addChangelogData({
+      packageName: 'my-package',
+      version: '1.0.0',
+      previousVersion: null,
+      revisionRange: 'HEAD',
+      repoUrl: null,
+      entries: [],
     });
+    fresh.setSharedEntries([]);
+    fresh.addTag('v1.0.0');
+    fresh.setCommitMessage('chore: release');
+    fresh.printJsonOutput();
+
+    expect(fresh.isJsonOutputMode()).toBe(false);
+    expect(fresh.getJsonData()).toEqual(initial);
+    expect(fresh.getPendingWriteCount()).toBe(0);
+    expect(logSpy).not.toHaveBeenCalled();
+    expect(fs.writeFileSync).not.toHaveBeenCalled();
+    logSpy.mockRestore();
   });
 
   describe('pending writes', () => {
@@ -334,6 +348,14 @@ describe('JSON Output Utilities', () => {
       expect(getPendingWriteCount()).toBe(0);
     });
 
+    it('should return each flushed path once', () => {
+      recordPendingWrite('/a/package.json', 'a');
+      recordPendingWrite('/a/Cargo.toml', 'b');
+      recordPendingWrite('/a/Cargo.toml', 'c');
+
+      expect(flushPendingWrites()).toEqual(['/a/package.json', '/a/Cargo.toml']);
+    });
+
     it('should clear pending writes when enableJsonOutput is called', () => {
       recordPendingWrite('/some/path.json', 'data');
       expect(getPendingWriteCount()).toBe(1);
@@ -357,6 +379,39 @@ describe('JSON Output Utilities', () => {
 
       expect(() => flushPendingWrites()).toThrow('permission denied');
       expect(getPendingWriteCount()).toBe(0);
+    });
+  });
+
+  describe('writeVersionFile', () => {
+    beforeEach(() => {
+      // An earlier test makes writeFileSync throw, and clearAllMocks keeps implementations.
+      vi.mocked(fs.writeFileSync).mockReset();
+    });
+
+    it('should buffer the write in a dry run and write it otherwise', () => {
+      enableJsonOutput(true);
+      writeVersionFile('/a/Cargo.toml', 'a', true);
+      expect(fs.writeFileSync).not.toHaveBeenCalled();
+      expect(getPendingWriteCount()).toBe(1);
+
+      writeVersionFile('/b/Cargo.toml', 'b', false);
+      expect(fs.writeFileSync).toHaveBeenCalledWith('/b/Cargo.toml', 'b');
+    });
+
+    it('should list the files no update names as additionalFiles', () => {
+      addPackageUpdate('bridge', '2.0.0', '/repo/crates/bridge/Cargo.toml');
+      writeVersionFile('/repo/crates/bridge/Cargo.toml', 'bridge', false);
+      writeVersionFile('/repo/crates/driver/Cargo.toml', 'driver', false);
+      writeVersionFile('/repo/crates/driver/Cargo.toml', 'driver again', false);
+
+      expect(getJsonData().additionalFiles).toEqual(['/repo/crates/driver/Cargo.toml']);
+    });
+
+    it('should leave additionalFiles out when every written file belongs to an update', () => {
+      addPackageUpdate('bridge', '2.0.0', '/repo/crates/bridge/Cargo.toml');
+      writeVersionFile('/repo/crates/bridge/Cargo.toml', 'bridge', false);
+
+      expect(getJsonData()).not.toHaveProperty('additionalFiles');
     });
   });
 
@@ -401,7 +456,6 @@ describe('JSON Output Utilities', () => {
       fresh.enableJsonOutput();
       fresh.addPackageUpdate('pkg', '1.0.0', '/pkg.json');
 
-      // Reset mode to simulate disabled state
       const freshDisabled = await (async () => {
         vi.resetModules();
         return import('../../../src/utils/jsonOutput.js');
@@ -525,10 +579,30 @@ describe('JSON Output Utilities', () => {
       });
       printJsonOutput();
 
-      const output = consoleSpy.mock.calls[0][0];
-      const parsed = JSON.parse(output);
-      expect(parsed.changelogs).toHaveLength(1);
-      expect(parsed.changelogs[0].entries[0].description).toBe('New feature');
+      const envelope = JSON.parse(consoleSpy.mock.calls[0][0]);
+      expect(envelope.status).toBe('success');
+      expect(envelope.data.changelogs).toHaveLength(1);
+      expect(envelope.data.changelogs[0].entries[0].description).toBe('New feature');
+    });
+
+    it('should report changed only when a real run produced updates', () => {
+      const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+      enableJsonOutput(true);
+      addPackageUpdate('test-package', '1.0.0', '/path/to/package.json');
+      printJsonOutput();
+      expect(JSON.parse(consoleSpy.mock.calls[0][0]).changed).toBe(false);
+
+      consoleSpy.mockClear();
+      enableJsonOutput(false);
+      addPackageUpdate('test-package', '1.0.0', '/path/to/package.json');
+      printJsonOutput();
+      expect(JSON.parse(consoleSpy.mock.calls[0][0]).changed).toBe(true);
+
+      consoleSpy.mockClear();
+      enableJsonOutput(false);
+      printJsonOutput();
+      expect(JSON.parse(consoleSpy.mock.calls[0][0]).changed).toBe(false);
     });
   });
 
@@ -546,7 +620,7 @@ describe('JSON Output Utilities', () => {
       expect(byName('app')).toMatchObject({ role: 'target' });
       expect(byName('app')?.prerequisiteOf).toBeUndefined();
       expect(byName('core')).toMatchObject({ role: 'prerequisite', prerequisiteOf: ['app'] });
-      // The root lockstep bump is neither a target nor a prerequisite — left untagged.
+      // The root lockstep bump is neither a target nor a prerequisite.
       expect(byName('root')?.role).toBeUndefined();
     });
   });

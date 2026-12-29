@@ -1,4 +1,4 @@
-import type { VersionOutput } from '@releasekit/core';
+import { RK_GRAD_SYNC_MARKER, type VersionOutput } from '@releasekit/core';
 import { describe, expect, it } from 'vitest';
 import {
   type ChannelToggleConfig,
@@ -6,8 +6,10 @@ import {
   computeHierarchy,
   extractChannelSelection,
   extractSelection,
+  extractSyncGraduation,
   type PrimaryConfig,
   renderSelectionRegion,
+  renderSyncGraduation,
   resolveChannelConflicts,
   selectionWarnings,
   validatePrimaryPackages,
@@ -95,13 +97,12 @@ describe('selection-region', () => {
       ];
       const body = `## Release\n\n${renderSelectionRegion(updates, new Set(['@scope/b']))}\n\nchangelog`;
 
-      expect(extractSelection(body)).toEqual({ deselected: ['@scope/b'] });
+      expect(extractSelection(body)).toEqual({ deselected: ['@scope/b'], rows: ['@scope/a', '@scope/b'] });
     });
 
     it('should take package identity from the marker, not the edited display text', () => {
-      // A maintainer mangles the visible label but leaves the marker — identity must follow the marker.
       const body = `<!-- releasekit-selection -->\n\n- [ ] \`whatever the human typed\` <!-- rk-sel:@scope/real -->\n\n<!-- releasekit-selection-end -->`;
-      expect(extractSelection(body)).toEqual({ deselected: ['@scope/real'] });
+      expect(extractSelection(body)).toEqual({ deselected: ['@scope/real'], rows: ['@scope/real'] });
     });
 
     it('should round-trip a deselection through render → extract → render (merge-preserve)', () => {
@@ -109,7 +110,6 @@ describe('selection-region', () => {
         { packageName: '@scope/a', newVersion: '1.1.0', filePath: '' },
         { packageName: '@scope/b', newVersion: '2.0.0', filePath: '' },
       ];
-      // First render all-ticked, simulate the human unticking b, then re-render from the extracted set.
       const seeded = renderSelectionRegion(updates, new Set());
       const edited = seeded.replace('[x] `@scope/b`', '[ ] `@scope/b`');
       const extracted = extractSelection(edited);
@@ -146,7 +146,7 @@ describe('selection-region', () => {
       const warnings = selectionWarnings(updates, new Set(['@scope/core']), {});
 
       expect(warnings).toHaveLength(1);
-      expect(warnings[0]?.reason).toContain('prerequisite of still-selected');
+      expect(warnings[0]?.reason).toContain('is a prerequisite of `@scope/app`, which is still releasing');
     });
 
     it('should not warn when the prerequisite and all its targets are deselected together', () => {
@@ -170,15 +170,13 @@ describe('selection-region', () => {
         { packageName: '@scope/a', newVersion: '1.1.0', filePath: '', group: 'g' },
         { packageName: '@scope/b', newVersion: '1.1.0', filePath: '', group: 'g' },
       ];
-      // Whole group held (e.g. a primary cascade) is coherent — only a partial hold splits it.
+      // A whole-group hold is coherent - only a partial hold splits it.
       expect(
         selectionWarnings(updates, new Set(['@scope/a', '@scope/b']), { g: { sync: 'independent' } }),
       ).toHaveLength(0);
       expect(selectionWarnings(updates, new Set(['@scope/a']), { g: { sync: 'independent' } })).toHaveLength(1);
     });
   });
-
-  // --- Hierarchical / release-unit selection ---
 
   describe('hierarchical selection', () => {
     const tauriGroups = { tauri: { sync: 'linked' as const, packages: ['@wdio/tauri-*', 'tauri-plugin-*'] } };
@@ -289,9 +287,7 @@ describe('selection-region', () => {
           groups: { core: { sync: 'linked', packages: ['@scope/*'] } },
           allPackageNames: ['@scope/a', '@scope/b', '@scope/shared'],
         });
-        // Only one owner held → shared keeps releasing.
         expect([...cascadeDeselection(h, new Set(['@scope/a']))].sort()).toEqual(['@scope/a']);
-        // Both owners held → shared held too.
         expect([...cascadeDeselection(h, new Set(['@scope/a', '@scope/b']))].sort()).toEqual([
           '@scope/a',
           '@scope/b',
@@ -307,7 +303,7 @@ describe('selection-region', () => {
 
       it('should escalate a legacy directly-held child to holding its whole unit (transition fail-safe)', () => {
         // First run after primaryPackages is enabled, a child unticked in the old flat body arrives
-        // here directly — it must hold its whole unit so the held-back package never silently ships.
+        // here directly - it must hold its whole unit so the held-back package never silently ships.
         const h = computeHierarchy(tauriUpdates, cfg());
         expect([...cascadeDeselection(h, new Set(['@wdio/tauri-plugin']))].sort()).toEqual([
           '@wdio/tauri-plugin',
@@ -325,14 +321,14 @@ describe('selection-region', () => {
         expect(region).toContain('  - `@wdio/tauri-plugin` → 1.4.0 · coupled');
         expect(region).toContain('  - `tauri-plugin-wdio-webdriver` → 1.4.0 · coupled');
         expect(region).toContain('  </details>');
-        // Children are never task items and carry no marker — their state is derived, not toggled.
+        // Children are never task items and carry no marker - their state is derived, not toggled.
         expect(region).not.toContain('[x] `@wdio/tauri-plugin`');
         expect(region).not.toContain('rk-sel:@wdio/tauri-plugin');
       });
 
       it('should label independent-group members "bundled" rather than "coupled"', () => {
         // independent members version on their own commit-driven lines but ship atomically with the
-        // unit — "coupled" implies a shared version they don't have; "bundled" conveys atomic shipping.
+        // unit - "coupled" implies a shared version they don't have; "bundled" conveys atomic shipping.
         const independent = { tauri: { sync: 'independent' as const, packages: ['@wdio/tauri-*', 'tauri-plugin-*'] } };
         const region = renderSelectionRegion(tauriUpdates, new Set(), cfg({ groups: independent }));
         expect(region).toContain('  <details><summary>ships 2 bundled</summary>');
@@ -342,8 +338,7 @@ describe('selection-region', () => {
       });
 
       it('should keep an independent primary’s prerequisite as "coupled", not "bundled"', () => {
-        // A prerequisite ships with the unit but isn't a group member — it has no version-bundle with
-        // the independent group, so it keeps `coupled` even while the true group member shows `bundled`.
+        // A prerequisite ships with the unit but isn't a group member, so it keeps `coupled`.
         const independent = { tauri: { sync: 'independent' as const, packages: ['@wdio/tauri-*', 'tauri-plugin-*'] } };
         const updates: Update[] = [
           { packageName: '@wdio/tauri-service', newVersion: '1.4.0', filePath: '', group: 'tauri' },
@@ -430,8 +425,6 @@ describe('selection-region', () => {
     });
   });
 
-  // --- Channel-grouped sections ---
-
   describe('channel-grouped sections', () => {
     const STABLE = '#### Stable — advancing on `latest`';
     const PRERELEASE = '#### Prereleases — advancing on their pre-release dist-tag';
@@ -445,7 +438,6 @@ describe('selection-region', () => {
 
       expect(region).toContain(STABLE);
       expect(region).toContain(PRERELEASE);
-      // Stable section precedes the prerelease section, and each row sits under its own heading.
       expect(region.indexOf(STABLE)).toBeLessThan(region.indexOf(PRERELEASE));
       expect(region.indexOf(STABLE)).toBeLessThan(region.indexOf('rk-sel:@scope/a'));
       expect(region.indexOf('rk-sel:@scope/a')).toBeLessThan(region.indexOf(PRERELEASE));
@@ -492,7 +484,6 @@ describe('selection-region', () => {
     });
 
     it('should derive the channel from the version when the update carries none (old manifest)', () => {
-      // No `channel` field (old manifest): the section split falls back to deriveReleaseChannel.
       const updates: Update[] = [
         { packageName: '@scope/a', newVersion: '1.1.0', filePath: '' },
         { packageName: '@scope/b', newVersion: '2.0.0-next.1', filePath: '' },
@@ -511,7 +502,7 @@ describe('selection-region', () => {
       ];
       const body = `## Release\n\n${renderSelectionRegion(updates, new Set(['@scope/b']))}\n\nfooter`;
       // The prerelease row's dist-tag suffix sits before the marker, so identity round-trips unchanged.
-      expect(extractSelection(body)).toEqual({ deselected: ['@scope/b'] });
+      expect(extractSelection(body)).toEqual({ deselected: ['@scope/b'], rows: ['@scope/a', '@scope/b'] });
     });
 
     describe('hierarchical (release units)', () => {
@@ -547,8 +538,6 @@ describe('selection-region', () => {
 
         expect(region).toContain(STABLE);
         expect(region).toContain(PRERELEASE);
-        // The stable primary lands in the Stable section; the prerelease unit (primary + coupled
-        // member) lands whole in the Prereleases section under its primary's channel.
         expect(region.indexOf(STABLE)).toBeLessThan(region.indexOf('rk-sel:@scope/cli'));
         expect(region.indexOf('rk-sel:@scope/cli')).toBeLessThan(region.indexOf(PRERELEASE));
         expect(region).toContain('- [x] **`@scope/ui-core`** → 1.0.0-next.2 · `next` <!-- rk-sel:@scope/ui-core -->');
@@ -571,8 +560,10 @@ describe('selection-region', () => {
 
   describe('channel toggles', () => {
     const channel = (over: Partial<ChannelToggleConfig> = {}): ChannelToggleConfig => ({
+      graduatable: new Set(['@scope/a', '@scope/app', '@scope/b', '@scope/c', '@scope/lib']),
       prereleased: new Set(),
       graduated: new Set(),
+      graduateLabel: (name) => `graduate:${name}`,
       ...over,
     });
 
@@ -598,6 +589,80 @@ describe('selection-region', () => {
         const region = renderSelectionRegion(updates, new Set(), undefined, undefined, channel());
         expect(region).toContain('  - [ ] graduate to stable → `1.0.0` <!-- rk-grad:@scope/a -->');
       });
+
+      it('should offer only the graduate toggle when prerelease toggles are off', () => {
+        const updates: Update[] = [
+          { packageName: '@scope/a', newVersion: '1.1.0', filePath: '', channel: 'stable' },
+          { packageName: '@scope/b', newVersion: '1.0.0-next.4', filePath: '', channel: 'prerelease' },
+        ];
+        const region = renderSelectionRegion(
+          updates,
+          new Set(),
+          undefined,
+          undefined,
+          channel({ prereleased: undefined }),
+        );
+        expect(region).not.toContain('rk-pre:');
+        expect(region).toContain('  - [ ] graduate to stable → `1.0.0` <!-- rk-grad:@scope/b -->');
+      });
+
+      it.each([
+        ['an unchanged primary', [], new Set<string>(), true],
+        [
+          'a stable primary',
+          [{ packageName: '@scope/app', newVersion: '2.0.0', filePath: '' }],
+          new Set<string>(),
+          true,
+        ],
+        [
+          "a stable primary in the member's independent group",
+          [{ packageName: '@scope/app', newVersion: '2.0.0', filePath: '', group: 'g' }],
+          new Set<string>(),
+          true,
+        ],
+        [
+          'a held-back primary',
+          [{ packageName: '@scope/app', newVersion: '2.0.0', filePath: '' }],
+          new Set(['@scope/app']),
+          false,
+        ],
+        [
+          "a prerelease primary in the member's independent group",
+          [{ packageName: '@scope/app', newVersion: '2.0.0-next.1', filePath: '', group: 'g' }],
+          new Set<string>(),
+          true,
+        ],
+        [
+          'a primary whose toggle moves the member too',
+          [{ packageName: '@scope/app', newVersion: '2.0.0-next.1', filePath: '', group: 'g' }],
+          new Set<string>(),
+          false,
+          'linked',
+        ],
+      ])(
+        'should name the graduate label on a prerelease member of %s',
+        (_, primaryUpdates, deselected, named, sync = 'independent') => {
+          const inGroup = primaryUpdates.some((u) => 'group' in u);
+          const updates: Update[] = [
+            ...primaryUpdates,
+            {
+              packageName: '@scope/lib',
+              newVersion: '1.0.0-next.4',
+              filePath: '',
+              ...(inGroup ? { group: 'g' } : { role: 'prerequisite', prerequisiteOf: ['@scope/app'] }),
+            },
+          ];
+          const primary: PrimaryConfig = {
+            primaryPackages: ['@scope/app'],
+            selection: 'streamlined',
+            groups: { g: { sync, packages: ['@scope/*'] } },
+            allPackageNames: ['@scope/app', '@scope/lib'],
+          };
+          const region = renderSelectionRegion(updates, deselected, primary, undefined, channel());
+          expect(region).toContain('`@scope/lib` → 1.0.0-next.4');
+          expect(region.includes('label `graduate:@scope/lib` to graduate')).toBe(named);
+        },
+      );
 
       it('should reflect the ticked state of a prereleased package', () => {
         const updates: Update[] = [{ packageName: '@scope/a', newVersion: '10.2.0', filePath: '', channel: 'stable' }];
@@ -643,8 +708,43 @@ describe('selection-region', () => {
         };
         const region = renderSelectionRegion(updates, new Set(), primary, undefined, channel());
         expect(region).toContain('- [ ] ship as prerelease → `2.0.0-next.0` · `next` <!-- rk-pre:@scope/app -->');
-        // The streamlined member is a read-only bullet — it gets no channel toggle of its own.
         expect(region).not.toContain('rk-pre:@scope/lib');
+      });
+    });
+
+    describe('graduation rows', () => {
+      const graduation = (ticked: string[] = []) => ({
+        updates: [{ packageName: '@scope/c', newVersion: '2.1.0', filePath: '', channel: 'stable' as const }],
+        ticked: new Set(ticked),
+      });
+
+      it('should render graduation rows under their own heading after the release rows', () => {
+        const updates: Update[] = [{ packageName: '@scope/a', newVersion: '1.1.0', filePath: '' }];
+        const region = renderSelectionRegion(updates, new Set(), undefined, undefined, undefined, graduation());
+        expect(region).toContain('Untick a package to hold it back');
+        expect(region.indexOf('#### Graduate to stable')).toBeGreaterThan(region.indexOf('<!-- rk-sel:@scope/a -->'));
+        expect(region).toContain('- [ ] `@scope/c` graduate to stable → 2.1.0 <!-- rk-grad:@scope/c -->');
+      });
+
+      it('should lead a graduation-only region with its own hint and no heading', () => {
+        const region = renderSelectionRegion([], new Set(), undefined, undefined, undefined, graduation(['@scope/c']));
+        expect(region).toContain('Tick a package to graduate it to stable');
+        expect(region).not.toContain('#### Graduate to stable');
+        expect(region).toContain('- [x] `@scope/c` graduate to stable → 2.1.0 <!-- rk-grad:@scope/c -->');
+      });
+    });
+
+    describe('sync graduation checkbox', () => {
+      it('should round-trip the tick through its marker', () => {
+        expect(extractSyncGraduation(renderSyncGraduation('v1.1.0', true))).toBe(true);
+        expect(extractSyncGraduation(renderSyncGraduation('v1.1.0', false))).toBe(false);
+        expect(extractSyncGraduation('- [x] some other row')).toBe(false);
+      });
+
+      it('should read only the checkbox row, accepting a hand-typed [X]', () => {
+        const forged = `> - [x] graduate to stable → v1.1.0 ${RK_GRAD_SYNC_MARKER}`;
+        expect(extractSyncGraduation(`${forged}\n${renderSyncGraduation('v1.1.0', false)}`)).toBe(false);
+        expect(extractSyncGraduation(`- [X] graduate to stable → v1.1.0 ${RK_GRAD_SYNC_MARKER}`)).toBe(true);
       });
     });
 
@@ -661,29 +761,83 @@ describe('selection-region', () => {
           undefined,
           channel({ prereleased: new Set(['@scope/a']), graduated: new Set(['@scope/b']) }),
         );
-        expect(extractChannelSelection(region)).toEqual({ prereleased: ['@scope/a'], graduated: ['@scope/b'] });
+        expect(extractChannelSelection(region)).toEqual({
+          prereleased: ['@scope/a'],
+          graduated: ['@scope/b'],
+          ungraduated: [],
+          graduationRows: [],
+        });
       });
 
       it('should return empty sets when the body carries no selection region', () => {
-        expect(extractChannelSelection('nothing to see here')).toEqual({ prereleased: [], graduated: [] });
+        expect(extractChannelSelection('nothing to see here')).toEqual({
+          prereleased: [],
+          graduated: [],
+          ungraduated: [],
+          graduationRows: [],
+        });
       });
 
-      it('should ignore an unticked channel toggle', () => {
+      it('should ignore an unticked prerelease toggle', () => {
         const updates: Update[] = [{ packageName: '@scope/a', newVersion: '10.2.0', filePath: '', channel: 'stable' }];
         const region = renderSelectionRegion(updates, new Set(), undefined, undefined, channel());
-        expect(extractChannelSelection(region)).toEqual({ prereleased: [], graduated: [] });
+        expect(extractChannelSelection(region)).toEqual({
+          prereleased: [],
+          graduated: [],
+          ungraduated: [],
+          graduationRows: [],
+        });
+      });
+
+      it('should report an unticked graduate toggle, even with another of the package ticked', () => {
+        const region = [
+          '<!-- releasekit-selection -->',
+          '- [x] `core` → 1.1.0-next.4 <!-- rk-sel:core -->',
+          '  - [ ] graduate to stable → `1.1.0` <!-- rk-grad:core -->',
+          '- [x] `core` → 1.1.0-next.4 <!-- rk-sel:core -->',
+          '  - [x] graduate to stable → `1.1.0` <!-- rk-grad:core -->',
+          '<!-- releasekit-selection-end -->',
+        ].join('\n');
+        expect(extractChannelSelection(region)).toMatchObject({ graduated: ['core'], ungraduated: ['core'] });
+      });
+
+      it('should tell a graduation row from a nested toggle by whether the package has its own row', () => {
+        const updates: Update[] = [
+          { packageName: '@scope/b', newVersion: '1.0.0-next.4', filePath: '', channel: 'prerelease' },
+        ];
+        const region = renderSelectionRegion(
+          updates,
+          new Set(),
+          undefined,
+          undefined,
+          channel({ graduated: new Set(['@scope/b']) }),
+          {
+            updates: [{ packageName: '@scope/c', newVersion: '2.1.0', filePath: '', channel: 'stable' }],
+            ticked: new Set(['@scope/c']),
+          },
+        );
+        expect(extractChannelSelection(region)).toEqual({
+          prereleased: [],
+          graduated: ['@scope/b'],
+          ungraduated: [],
+          graduationRows: ['@scope/c'],
+        });
       });
 
       it('should drop a ticked channel toggle whose row is held back — held back wins', () => {
-        // Hand-crafted adversarial body: rk-sel unticked (held back) but rk-pre ticked. The hold-back
-        // wins, so the channel toggle is moot.
+        // Adversarial body: rk-sel unticked (held back) but rk-pre ticked.
         const region = [
           '<!-- releasekit-selection -->',
           '- [ ] `@scope/a` → 10.2.0 <!-- rk-sel:@scope/a -->',
           '  - [x] ship as prerelease → `10.2.0-next.0` · `next` <!-- rk-pre:@scope/a -->',
           '<!-- releasekit-selection-end -->',
         ].join('\n');
-        expect(extractChannelSelection(region)).toEqual({ prereleased: [], graduated: [] });
+        expect(extractChannelSelection(region)).toEqual({
+          prereleased: [],
+          graduated: [],
+          ungraduated: [],
+          graduationRows: [],
+        });
       });
     });
 
@@ -705,8 +859,7 @@ describe('selection-region', () => {
       });
 
       it('should treat a graduate glob target that covers a prereleased package as a conflict', () => {
-        // A broad graduate label like `graduate:@scope/*` must not slip past the exact prerelease name
-        // — an exact-string check would miss it and pass both scopes to the engine.
+        // An exact-string check would miss it and pass both scopes to the engine.
         expect(resolveChannelConflicts(['@scope/*'], ['@scope/a'])).toEqual({
           graduate: [],
           conflicts: ['@scope/*'],

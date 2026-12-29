@@ -1,13 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { parsePubspec } from '@releasekit/config';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getCargoInfo } from '../../../src/cargo/cargoHandler.js';
 import * as logging from '../../../src/utils/logging.js';
-import { getVersionFromManifests, throwIfNoManifestsFound } from '../../../src/utils/manifestHelpers.js';
+import { getVersionFromManifests } from '../../../src/utils/manifestHelpers.js';
 
-// Mock dependencies
 vi.mock('node:fs');
 vi.mock('node:path');
+vi.mock('@releasekit/config', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@releasekit/config')>();
+  return { ...actual, parsePubspec: vi.fn() };
+});
 vi.mock('../../../src/cargo/cargoHandler.js');
 vi.mock('../../../src/utils/logging.js');
 
@@ -15,16 +19,16 @@ describe('Manifest Helpers', () => {
   const mockPackageDir = '/test/package/dir';
   const mockPackageJsonPath = '/test/package/dir/package.json';
   const mockCargoTomlPath = '/test/package/dir/Cargo.toml';
+  const mockPubspecPath = '/test/package/dir/pubspec.yaml';
 
   beforeEach(() => {
     vi.clearAllMocks();
 
-    // Setup default path.join mock
     vi.mocked(path.join, { partial: true }).mockImplementation((...segments) => segments.join('/'));
 
-    // Default mock: no files exist
     vi.mocked(fs.existsSync, { partial: true }).mockReturnValue(false);
     vi.mocked(fs.readFileSync, { partial: true }).mockReturnValue('');
+    vi.mocked(parsePubspec).mockReturnValue({});
   });
 
   afterEach(() => {
@@ -33,14 +37,11 @@ describe('Manifest Helpers', () => {
 
   describe('getVersionFromManifests', () => {
     it('should return package.json version when it exists and has a version', () => {
-      // Setup
       vi.mocked(fs.existsSync, { partial: true }).mockImplementation((filePath) => filePath === mockPackageJsonPath);
       vi.mocked(fs.readFileSync, { partial: true }).mockReturnValue(JSON.stringify({ version: '1.0.0' }));
 
-      // Execute
       const result = getVersionFromManifests(mockPackageDir);
 
-      // Verify
       expect(result).toEqual({
         version: '1.0.0',
         manifestFound: true,
@@ -52,7 +53,6 @@ describe('Manifest Helpers', () => {
     });
 
     it("should fall back to Cargo.toml when package.json doesn't exist", () => {
-      // Setup
       vi.mocked(fs.existsSync, { partial: true }).mockImplementation((filePath) => filePath === mockCargoTomlPath);
       vi.mocked(getCargoInfo, { partial: true }).mockReturnValue({
         name: 'test-package',
@@ -62,10 +62,8 @@ describe('Manifest Helpers', () => {
         content: { package: { name: 'test-package', version: '2.0.0' } },
       });
 
-      // Execute
       const result = getVersionFromManifests(mockPackageDir);
 
-      // Verify
       expect(result).toEqual({
         version: '2.0.0',
         manifestFound: true,
@@ -79,13 +77,12 @@ describe('Manifest Helpers', () => {
     });
 
     it('should fall back to Cargo.toml when package.json exists but has no version', () => {
-      // Setup - package.json exists but has no version
       vi.mocked(fs.existsSync, { partial: true }).mockImplementation(
         (filePath) => filePath === mockPackageJsonPath || filePath === mockCargoTomlPath,
       );
       vi.mocked(fs.readFileSync, { partial: true }).mockImplementation((filePath) => {
         if (filePath === mockPackageJsonPath) {
-          return JSON.stringify({ name: 'test-package' }); // No version
+          return JSON.stringify({ name: 'test-package' });
         }
         return '';
       });
@@ -97,10 +94,8 @@ describe('Manifest Helpers', () => {
         content: { package: { name: 'test-package', version: '2.0.0' } },
       });
 
-      // Execute
       const result = getVersionFromManifests(mockPackageDir);
 
-      // Verify
       expect(result).toEqual({
         version: '2.0.0',
         manifestFound: true,
@@ -111,7 +106,6 @@ describe('Manifest Helpers', () => {
     });
 
     it('should handle package.json parse errors and fall back to Cargo.toml', () => {
-      // Setup - package.json exists but is invalid JSON
       vi.mocked(fs.existsSync, { partial: true }).mockReturnValue(true);
       vi.mocked(fs.readFileSync, { partial: true }).mockImplementation((filePath) => {
         if (filePath === mockPackageJsonPath) {
@@ -127,10 +121,8 @@ describe('Manifest Helpers', () => {
         content: { package: { name: 'test-package', version: '2.0.0' } },
       });
 
-      // Execute
       const result = getVersionFromManifests(mockPackageDir);
 
-      // Verify
       expect(result).toEqual({
         version: '2.0.0',
         manifestFound: true,
@@ -141,17 +133,14 @@ describe('Manifest Helpers', () => {
     });
 
     it('should handle Cargo.toml errors', () => {
-      // Setup - Cargo.toml exists but fails to load
       vi.mocked(fs.existsSync, { partial: true }).mockImplementation((filePath) => filePath === mockCargoTomlPath);
       const mockError = new Error('Cargo.toml error');
       vi.mocked(getCargoInfo, { partial: true }).mockImplementation(() => {
         throw mockError;
       });
 
-      // Execute
       const result = getVersionFromManifests(mockPackageDir);
 
-      // Verify
       expect(result).toEqual({
         version: null,
         manifestFound: false,
@@ -161,13 +150,25 @@ describe('Manifest Helpers', () => {
       expect(logging.log).toHaveBeenCalledWith(expect.stringContaining('Error reading Cargo.toml:'), 'warning');
     });
 
-    it('should return null when no manifests exist', () => {
-      // Setup - no files exist (default mock)
+    it('should fall back to pubspec.yaml when package.json and Cargo.toml are absent', () => {
+      vi.mocked(fs.existsSync, { partial: true }).mockImplementation((filePath) => filePath === mockPubspecPath);
+      vi.mocked(parsePubspec).mockReturnValue({ name: 'test_package', version: '3.1.0' });
 
-      // Execute
       const result = getVersionFromManifests(mockPackageDir);
 
-      // Verify
+      expect(result).toEqual({
+        version: '3.1.0',
+        manifestFound: true,
+        manifestPath: mockPubspecPath,
+        manifestType: 'pubspec.yaml',
+      });
+      expect(parsePubspec).toHaveBeenCalledWith(mockPubspecPath);
+      expect(logging.log).toHaveBeenCalledWith('Found version 3.1.0 in pubspec.yaml', 'debug');
+    });
+
+    it('should return null when no manifests exist', () => {
+      const result = getVersionFromManifests(mockPackageDir);
+
       expect(result).toEqual({
         version: null,
         manifestFound: false,
@@ -177,21 +178,18 @@ describe('Manifest Helpers', () => {
     });
 
     it('should return null when both manifests exist but neither has a version', () => {
-      // Setup - both files exist but neither has a version
       vi.mocked(fs.existsSync, { partial: true }).mockReturnValue(true);
-      vi.mocked(fs.readFileSync, { partial: true }).mockReturnValue(JSON.stringify({ name: 'test-package' })); // No version
+      vi.mocked(fs.readFileSync, { partial: true }).mockReturnValue(JSON.stringify({ name: 'test-package' }));
       vi.mocked(getCargoInfo, { partial: true }).mockReturnValue({
         name: 'test-package',
-        version: '', // No version
+        version: '',
         path: mockCargoTomlPath,
         dir: mockPackageDir,
         content: { package: { name: 'test-package' } },
       });
 
-      // Execute
       const result = getVersionFromManifests(mockPackageDir);
 
-      // Verify
       expect(result).toEqual({
         version: null,
         manifestFound: false,
@@ -200,15 +198,6 @@ describe('Manifest Helpers', () => {
       });
       expect(logging.log).toHaveBeenCalledWith('No version field found in package.json', 'debug');
       expect(logging.log).toHaveBeenCalledWith('No version field found in Cargo.toml', 'debug');
-    });
-  });
-
-  describe('throwIfNoManifestsFound', () => {
-    it('should throw an error with the correct paths', () => {
-      // Execute & Verify
-      expect(() => throwIfNoManifestsFound(mockPackageDir)).toThrow(
-        `Neither package.json nor Cargo.toml found at ${mockPackageDir}. Checked paths: ${mockPackageJsonPath}, ${mockCargoTomlPath}. Cannot determine version.`,
-      );
     });
   });
 });

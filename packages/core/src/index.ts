@@ -1,12 +1,53 @@
-export { findCargoLockfile } from './cargo.js';
 export {
+  type CargoLockBump,
+  type CargoLockGit,
+  type CargoLockUpdate,
+  findCargoLockfile,
+  findCargoPathDependencies,
+  findCargoWorkspaceRoot,
+  listCargoManifests,
+  planCargoLockUpdates,
+} from './cargo.js';
+export {
+  type BundledPackage,
+  type Change,
+  ChangeIndex,
+  type ChangelogBlockEntry,
+  type PackageReleaseSettings,
+  PROJECT_WIDE_HEADING,
+  renderBundledBlocks,
+  renderChangelogBlock,
+  renderChangelogSections,
+  repoUrlFallback,
+  resolvePackageNotes,
+  sharedPackageEntriesOf,
+  shownBundledEntries,
+  underPackageHeading,
+  unlistedEntries,
+} from './changelogBlock.js';
+export {
+  type ChangelogEntryLineInput,
   type ChangelogRefsMode,
   escapeChangelogMentions,
   neutralizeDescriptionRefs,
   parseGitHubOwnerRepo,
+  removeDescriptionRefs,
+  renderChangelogEntryLine,
   renderIssueRefs,
 } from './changelogRefs.js';
-export { readPackageVersion } from './cli.js';
+export {
+  BREAKING_SECTION,
+  type ChangelogCategories,
+  type ChangelogSection,
+  groupChangelogSections,
+} from './changelogSections.js';
+export {
+  enterProjectDir,
+  type ProjectDirOptions,
+  readPackageVersion,
+  writeEnvelope,
+  writeErrorEnvelope,
+} from './cli.js';
 export {
   buildDependencyGraph,
   type Ecosystem,
@@ -23,6 +64,7 @@ export {
   exitCodeForError,
   successEnvelope,
   toEnvelopeError,
+  unwrapEnvelope,
 } from './envelope.js';
 export { EXIT_CODES, type ExitCode, InputError, ReleaseKitError } from './errors.js';
 export {
@@ -40,9 +82,16 @@ export {
   trace,
   warn,
 } from './logger.js';
-export { extractMarkerRegion, type MarkerData, markerData, wrapMarkerRegion } from './marker.js';
+export {
+  escapeCommentOpeners,
+  extractMarkerRegion,
+  type MarkerData,
+  markerData,
+  wrapMarkerRegion,
+} from './marker.js';
 export {
   extractNotesRegion,
+  hasUnterminatedNotesRegion,
   NOTES_MARKER,
   NOTES_MARKER_END,
   wrapNotesRegion,
@@ -55,8 +104,10 @@ export {
 } from './packageUtils.js';
 export { isPathWithinRoot } from './paths.js';
 export { type PrerequisiteResolution, resolvePrerequisites } from './prerequisites.js';
+export { writeReleaseNotesFile } from './releaseBody.js';
 export {
   extractSelectionRegion,
+  RK_GRAD_SYNC_MARKER,
   rkGradMarker,
   rkPreMarker,
   rkSelMarker,
@@ -64,13 +115,44 @@ export {
   SELECTION_MARKER_END,
   wrapSelectionRegion,
 } from './selectionRegion.js';
-export {
-  deriveReleaseChannel,
-  type ReleaseChannel,
-  type VersionAction,
-  type VersionChangelogEntry,
-  type VersionOutput,
-  type VersionPackageChangelog,
-  type VersionPackageUpdate,
+export type {
+  ReleaseChannel,
+  VersionAction,
+  VersionBundledPackage,
+  VersionBundledRelease,
+  VersionChangelogEntry,
+  VersionOutput,
+  VersionPackageChangelog,
+  VersionPackageUpdate,
 } from './types.js';
-export { assertNotOption, sanitizePackageName } from './utils.js';
+export {
+  assertNotOption,
+  matchesPackageName,
+  sanitizePackageName,
+  startsWithPackageName,
+  unscopedPackageName,
+} from './utils.js';
+export {
+  compareVersions,
+  containsVersion,
+  deriveReleaseChannel,
+  incrementVersion,
+  isBareVersion,
+  isPrerelease,
+  isStableTag,
+  isStableVersion,
+  isValidVersion,
+  normalizeVersion,
+  parseVersion,
+  prereleaseIdOf,
+  type ReleaseType,
+  satisfiesRange,
+  stableBase,
+  startsWithVersion,
+  trailingVersion,
+  VERSION_PATTERN,
+  versionDiff,
+  versionFromTag,
+  versionGt,
+  versionLt,
+} from './version.js';

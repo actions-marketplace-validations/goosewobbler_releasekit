@@ -26,6 +26,8 @@ env:
 jobs:
   detect-changes:
     name: Detect Changes
+    # The standing PR is main's code plus version bumps, so there's nothing new to test.
+    if: github.head_ref != 'release/next' || github.event.pull_request.head.repo.full_name != github.repository
     uses: ./.github/workflows/_ci-detect-changes.reusable.yml
     with:
       force_all: ${{ inputs.force_all || false }}
@@ -33,7 +35,7 @@ jobs:
   build:
     name: Build
     needs: [detect-changes]
-    if: needs.detect-changes.outputs.has_changes == 'true'
+    if: needs.detect-changes.outputs.has_changes == 'true' || needs.detect-changes.outputs.run_live == 'true'
     uses: ./.github/workflows/_ci-build.reusable.yml
     with:
       os: ubuntu-latest
@@ -49,12 +51,14 @@ jobs:
 
       - name: Validate lockfile
         run: |
-          doc_count=$(grep -c "^lockfileVersion" pnpm-lock.yaml || echo "0")
-          if [ "$doc_count" != "1" ]; then
-            echo "ERROR: Lockfile has $doc_count documents (expected 1)"
+          # pnpm 11+ prepends an env document (pnpm's own version); only the main document has `settings:`.
+          main_docs=$(grep -c "^settings:" pnpm-lock.yaml || true)
+          all_docs=$(grep -c "^lockfileVersion" pnpm-lock.yaml || true)
+          if [ "$main_docs" != "1" ] || [ "$all_docs" -gt 2 ]; then
+            echo "ERROR: Lockfile has $all_docs documents, $main_docs main (expected 1 main + optional pnpm env document)"
             exit 1
           fi
-          echo "Lockfile validated: $doc_count document(s)"
+          echo "Lockfile validated: $all_docs document(s)"
 
   action-test-harness:
     name: Action Test Harness
@@ -88,6 +92,55 @@ jobs:
 
       - name: Run multi-registry test harness (npm disabled, cargo only)
         run: pnpm test:harness:multi-npm-disabled
+
+      # Run action.yml itself on a fixture with a relative project-dir and config, since the test harness doesn't.
+      # Skipped on push, where the release would pick up the labels of the releasekit PR that just merged.
+      - name: Create a fixture project for the action
+        if: github.event_name != 'push'
+        run: |
+          git init -q --bare "$RUNNER_TEMP/fixture-origin.git"
+          mkdir -p fixture/packages/rk-fixture
+          cd fixture
+          git init -q -b main
+          git config user.name test
+          git config user.email test@example.com
+          echo '{ "name": "rk-fixture-root", "private": true }' > package.json
+          printf 'packages:\n  - "packages/*"\n' > pnpm-workspace.yaml
+          echo '{ "version": { "preset": "angular", "versionPrefix": "v" }, "ci": { "releaseTrigger": "commit" } }' > releasekit.config.json
+          echo '{ "name": "rk-fixture", "version": "1.0.0" }' > packages/rk-fixture/package.json
+          git add -A
+          git commit -qm "chore: init"
+          git tag v1.0.0
+          printf '{ "packages/rk-fixture": { "name": "rk-fixture", "version": "1.0.0", "at": "%s" } }\n' "$(git rev-parse HEAD)" > releasekit.versions.json
+          git add releasekit.versions.json
+          git commit -qm "chore: adopt the version record"
+          echo '// feature' > packages/rk-fixture/index.js
+          git add -A
+          git commit -qm "feat: add a feature"
+          git remote add origin "$RUNNER_TEMP/fixture-origin.git"
+          git push -q origin main --tags
+
+      - name: Run the action on the fixture
+        if: github.event_name != 'push'
+        id: fixture-release
+        uses: ./
+        with:
+          mode: release
+          project-dir: fixture
+          config: releasekit.config.json
+          skip-checkout: 'true'
+          dry-run: 'true'
+          json: 'true'
+          skip-notes: 'true'
+
+      - name: Check the action released the fixture
+        if: github.event_name != 'push'
+        env:
+          HAS_CHANGES: ${{ steps.fixture-release.outputs.has-changes }}
+          VERSION_OUTPUT: ${{ steps.fixture-release.outputs.version-output }}
+        run: |
+          test "$HAS_CHANGES" = true
+          jq -e '.updates[] | select(.packageName == "rk-fixture" and .newVersion == "1.1.0")' <<< "$VERSION_OUTPUT"
 
   lint:
     name: Lint
@@ -190,10 +243,36 @@ jobs:
       os: ${{ matrix.os }}
       cache_key: ${{ needs.build.outputs.cache_key }}
 
+  live-tests:
+    name: Live Tests
+    needs: [detect-changes, build]
+    # Skip forks (no secrets) and the standing release PR (version bumps only).
+    if: >-
+      needs.detect-changes.outputs.run_live == 'true' &&
+      github.head_ref != 'release/next' &&
+      github.repository == 'goosewobbler/releasekit' &&
+      (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+    uses: ./.github/workflows/_ci-live.reusable.yml
+    with:
+      cache_key: ${{ needs.build.outputs.cache_key }}
+    secrets:
+      OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+
   ci-status:
     name: CI Status
     if: always()
-    needs: [detect-changes, build, lockfile-validation, action-test-harness, lint, typecheck, unit-tests, integration-tests, package-tests, e2e-tests]
+    needs:
+      - detect-changes
+      - build
+      - lockfile-validation
+      - action-test-harness
+      - lint
+      - typecheck
+      - unit-tests
+      - integration-tests
+      - package-tests
+      - e2e-tests
+      - live-tests
     runs-on: ubuntu-latest
     steps:
       - name: Check CI results

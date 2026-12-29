@@ -1,18 +1,14 @@
-/**
- * Cargo.toml management utilities for releasekit-version
- */
-
 import fs from 'node:fs';
 import path from 'node:path';
 import type { CargoManifest } from '@releasekit/config';
-import { isCargoToml, parseCargoToml } from '@releasekit/config';
+import { isCargoToml, isCrateVersioned, parseCargoToml } from '@releasekit/config';
 import * as TOML from 'smol-toml';
-import { addPackageUpdate, recordPendingWrite } from '../utils/jsonOutput.js';
+import { addPackageUpdate, writeVersionFile } from '../utils/jsonOutput.js';
 import { log } from '../utils/logging.js';
+import { recordCargoBump } from './cargoLock.js';
 
 export { isCargoToml };
 
-// Define the CargoInfo interface for internal use
 export interface CargoInfo {
   name: string;
   version: string;
@@ -21,17 +17,14 @@ export interface CargoInfo {
   content: CargoManifest;
 }
 
-/**
- * Get cargo info from Cargo.toml
- */
-export function getCargoInfo(cargoPath: string): CargoInfo {
-  if (!fs.existsSync(cargoPath)) {
+export function getCargoInfo(cargoPath: string, content?: string): CargoInfo {
+  if (content === undefined && !fs.existsSync(cargoPath)) {
     log(`Cargo.toml file not found at: ${cargoPath}`, 'error');
     throw new Error(`Cargo.toml file not found at: ${cargoPath}`);
   }
 
   try {
-    const cargo = parseCargoToml(cargoPath);
+    const cargo = parseCargoToml(cargoPath, content);
 
     if (!cargo.package?.name) {
       log(`Package name not found in: ${cargoPath}`, 'error');
@@ -55,11 +48,26 @@ export function getCargoInfo(cargoPath: string): CargoInfo {
   }
 }
 
+export function isVersionedCrate(cargoPath: string): boolean {
+  let cargo: CargoManifest;
+  try {
+    cargo = parseCargoToml(cargoPath);
+  } catch (error) {
+    throw new Error(`Cannot parse ${cargoPath}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return isCrateVersioned(cargo);
+}
+
 /**
- * Update a Cargo.toml file with a new version
- * Preserves comments and formatting as much as possible
+ * Records the bump for the end-of-run Cargo.lock sync. Every version-step bump goes through here, so no
+ * strategy can skip the sync.
  */
-export function updateCargoVersion(cargoPath: string, version: string, dryRun = false): void {
+export function updateCargoVersion(
+  cargoPath: string,
+  version: string,
+  dryRun = false,
+  { recordAs, isRoot }: { recordAs?: string; isRoot?: boolean } = {},
+): void {
   try {
     const cargo = parseCargoToml(cargoPath);
     const packageName = cargo.package?.name;
@@ -68,24 +76,18 @@ export function updateCargoVersion(cargoPath: string, version: string, dryRun = 
       throw new Error(`No package name found in ${cargoPath}`);
     }
 
-    // Update the version in the manifest
     if (!cargo.package) {
       cargo.package = { name: packageName, version };
     } else {
       cargo.package.version = version;
     }
 
-    // Stringify once — used for either flush or immediate write
-    // Note: TOML.stringify does not preserve original formatting or comments.
+    // TOML.stringify does not preserve original formatting or comments.
     const updatedContent = TOML.stringify(cargo as Record<string, unknown>);
-    if (dryRun) {
-      recordPendingWrite(cargoPath, updatedContent);
-    } else {
-      fs.writeFileSync(cargoPath, updatedContent);
-    }
+    writeVersionFile(cargoPath, updatedContent, dryRun);
 
-    // Track update for JSON output
-    addPackageUpdate(packageName, version, cargoPath);
+    addPackageUpdate(recordAs ?? packageName, version, cargoPath, isRoot);
+    recordCargoBump({ cargoTomlPath: cargoPath, name: packageName, version });
 
     log(`${dryRun ? '[DRY RUN] Would update' : 'Updated'} Cargo.toml at ${cargoPath} to version ${version}`, 'success');
   } catch (error) {

@@ -1,38 +1,7 @@
 import * as fs from 'node:fs';
-import { info, type VersionOutput } from '@releasekit/core';
-import { z } from 'zod';
+import { info, unwrapEnvelope, type VersionOutput } from '@releasekit/core';
+import { VersionOutputSchema } from '@releasekit/core/version-output-schema';
 import { createPublishError, PublishErrorCode } from '../errors/index.js';
-
-const VersionChangelogEntrySchema = z.object({
-  type: z.string(),
-  description: z.string(),
-  issueIds: z.array(z.string()).optional(),
-  scope: z.string().optional(),
-  originalType: z.string().optional(),
-});
-
-const VersionPackageChangelogSchema = z.object({
-  packageName: z.string(),
-  version: z.string(),
-  previousVersion: z.string().nullable(),
-  revisionRange: z.string(),
-  repoUrl: z.string().nullable(),
-  entries: z.array(VersionChangelogEntrySchema),
-});
-
-const VersionPackageUpdateSchema = z.object({
-  packageName: z.string(),
-  newVersion: z.string(),
-  filePath: z.string(),
-});
-
-const VersionOutputSchema = z.object({
-  dryRun: z.boolean(),
-  updates: z.array(VersionPackageUpdateSchema),
-  changelogs: z.array(VersionPackageChangelogSchema),
-  commitMessage: z.string().optional(),
-  tags: z.array(z.string()),
-});
 
 export async function parseInput(inputPath?: string): Promise<VersionOutput> {
   let raw: string;
@@ -52,6 +21,13 @@ export async function parseInput(inputPath?: string): Promise<VersionOutput> {
     parsed = JSON.parse(raw);
   } catch {
     throw createPublishError(PublishErrorCode.INPUT_PARSE_ERROR, 'Input is not valid JSON');
+  }
+
+  // An unusable or failed upstream envelope is an input error (exit 3).
+  try {
+    parsed = unwrapEnvelope(parsed);
+  } catch (err) {
+    throw createPublishError(PublishErrorCode.INPUT_PARSE_ERROR, err instanceof Error ? err.message : String(err));
   }
 
   const result = VersionOutputSchema.safeParse(parsed);

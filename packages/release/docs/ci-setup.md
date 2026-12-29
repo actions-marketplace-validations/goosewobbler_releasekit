@@ -7,61 +7,24 @@ This guide covers common GitHub Actions patterns for automating releases with `@
 All workflows require:
 
 - `fetch-depth: 0` on checkout — ReleaseKit reads git history to determine version bumps
-- A `GITHUB_TOKEN` with `contents: write` permission for tagging and GitHub Releases
-- Node.js 20+
+- A `GITHUB_TOKEN` with `contents: write` permission for tagging and GitHub Releases, and `pull-requests: read` so `releasekit release` can read the labels of the merged PR it's releasing (see [Merged-PR labels](../../../docs/cli.md#merged-pr-labels))
+- Node.js 22.12+
 
 ---
 
 ## Minimal Setup (push to main)
 
-Trigger a release on every push to `main`. If there are no releasable commits, the command exits cleanly with code 0 and does nothing.
+Trigger a release on every push to `main`. If there are no releasable commits, the command exits cleanly with code 0 and does nothing. The example sets `ci.releaseTrigger: "commit"`, so a merged PR releases unless it's labelled `release:skip`.
+
+The workflow is [`examples/ci/minimal`](../../../examples/ci/minimal/release.yml). Its release step:
 
 ```yaml
-# .github/workflows/release.yml
-name: Release
-
-on:
-  push:
-    branches: [main]
-
-permissions:
-  contents: write
-  id-token: write       # for npm OIDC trusted publishing
-  pull-requests: write  # only needed if you enable ci.prPreview.refreshAfterRelease (below)
-
-jobs:
-  release:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - uses: pnpm/action-setup@v6
-
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          cache: pnpm
-          registry-url: 'https://registry.npmjs.org'
-
-      - run: pnpm install --frozen-lockfile
-
-      - run: pnpm exec releasekit release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # For OIDC trusted publishing (recommended) — no NPM_TOKEN needed.
-          # For token-based publishing: NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      # Optional: after the release moves `main`, refresh the "what would release" preview on still-open
-      # PRs (they otherwise stay frozen at the pre-release baseline). No-op unless you enable
-      # `ci.prPreview.refreshAfterRelease`. See "PR Preview Comments" below.
-      - run: pnpm exec releasekit refresh-after-release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+- run: pnpm exec releasekit release
+  env:
+    GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    # Token-based npm publishing instead of OIDC? Drop `id-token: write` and add:
+    # NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 ```
-
-> **Using npm?** Drop the `pnpm/action-setup` step, set `cache: npm` on `setup-node`, and replace `pnpm install --frozen-lockfile` with `npm ci` and `pnpm exec` with `npx`.
 
 ---
 
@@ -69,16 +32,7 @@ jobs:
 
 Only release when a PR is merged with a release label. Conventional commits determine the changelog entries; the label controls whether and at what level to bump.
 
-**Required labels** (customisable in config):
-
-| Label | Effect |
-|-------|--------|
-| `bump:patch` | Bump patch version |
-| `bump:minor` | Bump minor version |
-| `bump:major` | Bump major version |
-| `release:graduate` | Graduate a prerelease to stable |
-| `channel:prerelease` | Create a prerelease (requires bump:* label) |
-| `release:skip` | Suppress release on this PR |
+The release labels are `bump:patch`, `bump:minor` and `bump:major`, plus `release:graduate` to graduate a prerelease. Add `channel:prerelease` alongside a bump label to release a prerelease. The names are configurable: see [`ci.labels`](../../../docs/configuration.md#cilabels).
 
 #### Create the labels
 
@@ -97,10 +51,10 @@ In CI, add `--check`: it exits non-zero on a missing label, catching the silent 
 | `bump:patch` | `1.0.0` | `1.0.1` |
 | `bump:minor` | `1.0.0` | `1.1.0` |
 | `bump:major` | `1.0.0` | `2.0.0` |
-| _(no `bump:*` label — commit-driven)_ | `1.0.0-next.6` | `1.0.0-next.7` — increments the counter; the magnitude does **not** escalate the base, a fixed target until graduation (#500) |
-| `bump:patch` | `1.0.0-next.6` | `1.0.0-next.7` — advances the prerelease counter (no graduation) |
-| `bump:minor` | `1.0.0-next.6` | `1.1.0-next.0` — explicit magnitude: escalates the prerelease base (no graduation) |
-| `bump:major` | `1.0.0-next.6` | `2.0.0-next.0` — explicit magnitude: escalates the prerelease base (no graduation) |
+| _(no `bump:*` label — commit-driven)_ | `1.0.0-next.6` | `1.0.0-next.7` — advances the prerelease counter, whatever the commits' magnitude |
+| `bump:patch` | `1.0.0-next.6` | `1.0.0-next.7` — advances the prerelease counter |
+| `bump:minor` | `1.0.0-next.6` | `1.1.0-next.0` — starts a fresh minor prerelease line |
+| `bump:major` | `1.0.0-next.6` | `2.0.0-next.0` — starts a fresh major prerelease line |
 | `channel:prerelease` + `bump:patch` | `1.0.0` | `1.0.1-next.0` |
 | `channel:prerelease` + `bump:minor` | `1.0.0` | `1.1.0-next.0` |
 | `channel:prerelease` + `bump:major` | `1.0.0` | `2.0.0-next.0` |
@@ -113,76 +67,15 @@ In CI, add `--check`: it exits non-zero on a missing label, catching the silent 
 | `release:graduate` + any `bump:*` | `1.0.0-next.6` | `1.0.0` — bump label is ignored during stable promotion |
 | `release:graduate` + `bump:minor` | `1.0.0` | `1.1.0` — bump applies to already-stable packages |
 
-> **Each package's channel is derived from its *current* version, and the default advances along it
-> — a `-next` package never graduates to stable without an explicit `release:graduate`.** A standing
-> PR with permanently-mixed maturity (mature stable packages alongside incubating `-next` ones) is
-> normal: each package walks its own line, so the same merge can ship `10.2.0` (stable) and
-> `1.1.0-next.0` (prerelease) at once. The commit-driven default on a prerelease just **increments
-> the counter** (the base is a fixed target until graduation, #500). An explicit `bump:*` label is a
-> deliberate magnitude declaration, so it's honoured — on a prerelease a `bump:minor`/`bump:major`
-> **escalates the base** to a fresh line (above). Use `release:graduate` to promote, `channel:prerelease`
-> to drag a stable package onto a prerelease line.
+In short:
 
-> **`channel:prerelease` + `bump:*` escalates — it starts a *fresh* prerelease line at the chosen
-> magnitude, even when the package is already on a prerelease.** So `bump:major` + `channel:prerelease`
-> on `1.1.1-next.1` yields `2.0.0-next.0`, not `1.1.1-next.2`. To *iterate* an existing prerelease
-> counter (`2.0.0-next.0` → `2.0.0-next.1`), let the bump come from commits with **no** `bump:*`
-> label — the commit-driven default advances the counter and leaves the base alone (#500). (An
-> explicit `bump:*` label declares a magnitude and escalates the base instead.)
+- **A prerelease stays on its line** until `release:graduate` promotes it. Each package follows its own line, so one merge can ship `10.2.0` of a stable package and `1.1.0-next.0` of another.
+- **To advance a prerelease's counter**, let the commits set the bump, or use `bump:patch`. `bump:minor`, `bump:major`, and any bump with `channel:prerelease` start a fresh line instead.
+- **`channel:prerelease` needs a `bump:*` label** to release anything. `release:graduate` doesn't, because it leads to exactly one version.
 
-> **`channel:prerelease` is a channel modifier, never a standalone release trigger.** It does
-> nothing without a `bump:*` label in label/direct mode (it can't pick a magnitude on its own), and
-> in standing-pr mode it simply sets the channel for the next merge. Graduating a prerelease to its
-> stable base version is a distinct, standalone action carried by the `release:graduate` *flow*
-> label (`1.0.0-next.6` → `1.0.0`); it can stand alone in label/direct mode because graduation
-> resolves to exactly one version, and on an already-stable package it's a no-op. In standing-pr
-> mode the *merge* is the trigger, so `channel:prerelease` and `release:graduate` both act as
-> modifiers on the next merge. (The `release:` namespace is deliberate — graduation is a release
-> *decision*, not a channel selection.)
+On a standing PR the merge is the trigger, so both labels only change what the next merge releases: see [Label semantics](#label-semantics-in-standing-pr-mode).
 
-```yaml
-# .github/workflows/release.yml
-name: Release
-
-on:
-  push:
-    branches: [main]
-
-permissions:
-  contents: write
-  id-token: write
-  pull-requests: write  # `read` is enough for release alone; `write` is needed to refresh previews after release
-
-jobs:
-  release:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - uses: pnpm/action-setup@v6
-
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          cache: pnpm
-          registry-url: 'https://registry.npmjs.org'
-
-      - run: pnpm install --frozen-lockfile
-
-      - run: pnpm exec releasekit release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      # Optional: refresh open-PR previews against the post-release baseline.
-      # No-op unless ci.prPreview.refreshAfterRelease is enabled.
-      - run: pnpm exec releasekit refresh-after-release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-```
-
-> **Using npm?** Drop the `pnpm/action-setup` step, set `cache: npm` on `setup-node`, and replace `pnpm install --frozen-lockfile` with `npm ci` and `pnpm exec` with `npx`.
+The workflow is [`examples/ci/label-driven`](../../../examples/ci/label-driven/release.yml).
 
 Configure the trigger in `releasekit.config.json`:
 
@@ -193,16 +86,15 @@ Configure the trigger in `releasekit.config.json`:
     "labels": {
       "major": "bump:major",
       "minor": "bump:minor",
-      "patch": "bump:patch",
-      "skip": "release:skip"
+      "patch": "bump:patch"
     }
   }
 }
 ```
 
-Without a `bump:patch/minor/major` label on the merged PR, no release is triggered. The `labels` block shown above reflects the defaults — omit it if your repository already uses those label names.
+Without a `bump:*` or `release:graduate` label on the merged PR, `releasekit release` exits 0 without releasing. The `labels` block shown above reflects the defaults — omit it if your repository already uses those label names.
 
-See [@releasekit/release — CI Configuration](../README.md#ci-configuration) for all `ci.*` options.
+See the [configuration reference](../../../docs/configuration.md#ci) for all `ci.*` options.
 
 ### Scope labels
 
@@ -213,15 +105,14 @@ For monorepos, scope labels let a single PR target a subset of packages without 
   "ci": {
     "releaseTrigger": "label",
     "scopeLabels": {
-      "scope:core": "@myorg/*",
-      "scope:docs": "docs/**",
+      "scope:core": "@myorg/core-*",
       "scope:cli": "@myorg/cli"
     }
   }
 }
 ```
 
-When a PR is merged with a `scope:*` label, the gate resolves the glob and releases only the matching packages. Without a scope label, the gate falls back to releasing all packages with releasable changes since the last tag.
+When a PR is merged with a `scope:*` label and a `bump:*` label, `releasekit release` resolves the glob and releases only the matching packages. A scope label alone doesn't trigger a release with `releaseTrigger: "label"`. Without a scope label, it releases all packages with releasable changes since their last release.
 
 The CLI accepts `--scope <name>` to apply the same resolution from the command line:
 
@@ -230,76 +121,37 @@ pnpm exec releasekit release --scope core
 # or: npx releasekit release --scope core
 ```
 
-`--scope` and `--target` are mutually exclusive. Use `--target @myorg/foo,@myorg/bar` when you want explicit package names without going through the label map.
+Either `--scope` or `--target` replaces a merged PR's scope label, and `--scope` wins if you pass both. Use `--target @myorg/foo,@myorg/bar` when you want explicit package names without going through the label map.
 
 ---
 
 ## PR Preview Comments
 
-Post a comment on every PR showing what would be released if merged. Requires `pull-requests: write`.
+Post a comment on each PR showing what would be released if merged. Requires `pull-requests: write`.
 
-```yaml
-# .github/workflows/release-preview.yml
-name: Release Preview
+The workflow is [`examples/ci/release-preview`](../../../examples/ci/release-preview/release-preview.yml).
 
-on:
-  pull_request:
-    branches: [main]
-    types: [opened, synchronize, labeled, unlabeled]
-
-concurrency:
-  group: release-preview-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
-
-permissions:
-  pull-requests: write
-  contents: read
-
-jobs:
-  preview:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - uses: pnpm/action-setup@v6
-
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          cache: pnpm
-
-      - run: pnpm install --frozen-lockfile
-
-      - run: pnpm exec releasekit preview
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-```
-
-> **Using npm?** Drop the `pnpm/action-setup` step, set `cache: npm` on `setup-node`, and replace `pnpm install --frozen-lockfile` with `npm ci` and `pnpm exec` with `npx`.
-
-A ready-to-use template is available at [`templates/workflows/release-preview.yml`](../../../templates/workflows/release-preview.yml).
-
-### Keeping previews fresh after a release
+### Flagging stale previews after a release
 
 A preview is computed on `pull_request` events. When a release moves `main`, GitHub does **not**
 re-fire those events on other open PRs, so each one's prediction stays frozen at the *pre-release*
-baseline until it's pushed again. Enable a post-release refresh to fix this:
+baseline until it's pushed again. Turn on stale marking to flag this:
 
 ```jsonc
 {
   "ci": {
-    "prPreview": { "enabled": true, "refreshAfterRelease": true }
+    "prPreview": { "enabled": true, "markStaleAfterRelease": true }
   }
 }
 ```
 
-With `refreshAfterRelease` on, add a `refresh-after-release` step to your release job (see the
-[Minimal](#minimal-setup-push-to-main) and [Label-Based](#label-based-trigger) examples). After each
-release it replays the preview on still-open PRs that already have one — skipping drafts, the standing
-PR, and PRs without a preview, and bounded to 50 PRs per run. It's best-effort: a per-PR failure only
-warns. (`ci.prPreview: true` remains valid shorthand for `{ "enabled": true }`.)
+With `markStaleAfterRelease` on, each standing-PR publish, and each `releasekit release` that pushes the
+release branch, marks the previews on open PRs into that branch as stale; `releasekit publish` on its own
+doesn't. Each preview updates on its PR's next push or label change. Only the 50 most recently updated
+PRs are checked, and the release job needs `pull-requests: write`, which the direct-release examples leave
+out. It's best-effort: failures only warn, and a preview job already running when the release lands can
+replace the mark with a pre-release preview.
+(`ci.prPreview: true` remains valid shorthand for `{ "enabled": true }`.)
 
 ---
 
@@ -310,11 +162,11 @@ Accumulate release changes in a persistent "standing" PR that auto-updates as co
 **Benefits:**
 - Changes accumulate in a single PR — easier code review for release notes and version decisions
 - Merge controls timing — release when business/product goals align
-- Can coexist with label-triggered direct releases (see [combining strategies](#combining-standing-pr-with-label-triggered-direct-releases) below)
+- Can coexist with label-triggered direct releases (see [combining strategies](#combining-queued-and-immediate-releases) below)
 
 ### Setup requirements
 
-Standing PRs need configuration in three places: a repo setting, workflow permissions, and (optionally) secrets.
+Standing PRs need configuration in four places: a repo setting, workflow permissions, a `release` environment, and (optionally) secrets.
 
 **Repo setting (required):**
 
@@ -327,27 +179,56 @@ POST /repos/owner/repo/pulls - 403
 GitHub Actions is not permitted to create or approve pull requests.
 ```
 
-The `pull-requests: write` permission in the workflow is necessary but not sufficient — this is a separate org/repo-level toggle.
+The `pull-requests: write` permission in the workflow is necessary but not sufficient — this is a separate org/repo-level toggle. The same toggle also lets workflow tokens approve pull requests: see [Workflow token approvals](#workflow-token-approvals).
 
-**Workflow permissions** (in the workflow YAML):
+**Workflow permissions** (in the workflow YAML): the workflow grants none, and each job names its own. The jobs that write (`update`, `release`, `immediate` and `reconcile`) get:
 
 ```yaml
-permissions:
-  contents: write       # push to release branch, create tags
-  pull-requests: write  # create/update/close standing PR and comments
-  id-token: write       # npm OIDC trusted publishing
-  statuses: write       # post the releasekit/standing-pr status check
+    permissions:
+      contents: write       # push to release branch, create tags
+      pull-requests: write  # create/update/close standing PR and comments
+      statuses: write       # post the releasekit/standing-pr status check
 ```
+
+Only `release` and `immediate`, which publish, add `id-token: write` for npm OIDC trusted publishing. The `relay` job, which runs on the standing PR's events, holds only `actions: write`, and `detect` only reads.
 
 **Secrets:**
 
 | Secret | Used by | When required |
 |---|---|---|
-| `GITHUB_TOKEN` | both jobs | Always (auto-provided). |
-| `NPM_TOKEN` | `publish-release` | Only if not using OIDC. With OIDC, omit it entirely. |
-| `OLLAMA_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | `update-release-pr` | If `notes.releaseNotes.llm` is configured. Without it, LLM enhancement falls back to ungrouped output (logged as a warning, not a failure). |
+| `GITHUB_TOKEN` | all jobs | Always (auto-provided). |
+| `NPM_TOKEN` | `release` and `immediate` | Only if not using OIDC. With OIDC, omit it entirely. Store it in the `release` environment. |
+| `OLLAMA_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | `release` and `immediate` | Required for LLM-enhanced notes at publish time. Also pass to `update` and `reconcile` only if you use the `release:preview-notes` label. Without a key, the notes are built from the commits, with a warning. |
+| `RELEASE_APP_ID` / `RELEASE_APP_PRIVATE_KEY` | every job that writes | Only to act as a GitHub App: see [The release App](#the-release-app-optional). Store them in the `release` environment. |
 
 **Branch protection:** if `release/next` is protected, the bot's force-push will fail. Either leave the release branch unprotected or grant the bot bypass permissions.
+
+### The release environment
+
+Create a `release` environment (Settings → Environments), restrict its deployment branches to `main` (*Selected branches and tags*), and store the registry tokens, such as `NPM_TOKEN`, and the App's secrets in it. Every job that writes names the environment, so those secrets reach only runs on `main`, and a workflow edited on another branch can't read them. That's why the example runs its writers on `main` and relays the standing PR's events there.
+
+- **Trusted publishers.** Name the environment in each registry's trusted-publisher settings: on npm, the package's *Trusted publisher* entry for the repo and `standing-pr.yml`, with environment `release`. The registry then accepts an OIDC publish only from a job in that environment, which only runs on `main`.
+- **No reviewers or wait timers.** Updates run in the environment too, every hour and on every label or checkbox change, so a required reviewer would hold each of them.
+- **Deployments.** Each job that names the environment records a deployment to it.
+
+### The release App (optional)
+
+The example works with `GITHUB_TOKEN`. The release bot is then GitHub Actions, and the [rulesets](#branch-rulesets-the-merge-gate) need GitHub Actions as a bypass actor: the release-branch lock for every update, and the `main` ruleset for `release:immediate`, whose release commit goes straight to `main`. That bypass covers every workflow on every branch, so anyone with write access can push past the rulesets from a workflow, and [Code Owners review](#workflow-token-approvals) on `main` doesn't hold.
+
+A GitHub App closes that: only jobs in the `release` environment can mint its token, so only runs on `main` can bypass the rulesets. It matters in an org with many writers, or where Code Owners review on `main` has to hold. Switching needs no workflow edits:
+
+1. **Create the App** (Settings → Developer settings → GitHub Apps, under the org or your account), one per repository, named after it, such as `<repo>-release`: its key mints a token for every repository it's installed on. Turn the webhook off. Give it the repository permissions the jobs give `GITHUB_TOKEN`:
+   - **Contents:** read and write, to push the release branch, release commits and tags.
+   - **Pull requests:** read and write, for the standing PR, labels and comments.
+   - **Commit statuses:** read and write, for the `releasekit/standing-pr` check.
+
+   With an `@org/team` entry in `allowedActors`, also give it the **Members** organization permission (read): see [Token caveats](#token-caveats).
+2. **Install it** on the repository only.
+3. **Add two secrets** to the `release` environment: `RELEASE_APP_ID`, the App's ID, and `RELEASE_APP_PRIVATE_KEY`, a private key generated on the App's page. Each writer's first step mints an installation token from them; without them, the jobs use `GITHUB_TOKEN`.
+4. **Swap the bypass actor** on both rulesets: add the App, then remove GitHub Actions.
+5. **Close the open standing PR.** ReleaseKit trusts a release manifest only from the account that opened the PR, so it would refuse the App's manifest on the old one. The next update opens a new one as the App. A standing PR that merged before the switch still publishes and retries.
+
+With the App, commits and tags are authored as its bot user, `<name>[bot]`. Pushes made with an App token start workflows, unlike `GITHUB_TOKEN`'s. Each update's push to the release branch then runs your CI on the standing PR, so [keep CI off it](#keeping-ci-off-the-standing-pr). The token expires after an hour, so a release that runs longer can fail at its final push.
 
 ### Configuration
 
@@ -363,20 +244,9 @@ permissions:
 }
 ```
 
-All `ci.standingPr.*` options:
+All `ci.standingPr.*` options are in the [configuration reference](../../../docs/configuration.md#cistandingpr).
 
-| Field | Default | Purpose |
-|---|---|---|
-| `branch` | `release/next` | Bot-maintained release branch name. Force-reset to main on every update. |
-| `title` | `chore: release ${count} package(s)` | PR title template. Variables: `${count}` (package count), `${version}` (first updated package version). **Must start with a string that matches `release.ci.skipPatterns`** (default `chore: release `) — otherwise the squash-merge commit will trigger another standing-pr update on itself. |
-| `labels` | `["release"]` | Labels applied to the standing PR. Do not overlap with `bump:*` or `release:*` labels — those would cause the label-driven release flow to fire on the standing PR's merge. |
-| `deleteBranchOnMerge` | `true` | Delete `release/next` after publish completes. |
-| `mergeMethod` | `merge` | `merge` \| `squash` \| `rebase`. Squash recommended — produces a single `chore: release …` commit on main that the skip-pattern guard recognises. |
-| `minAge` | (unset) | Duration string (`6h`, `30m`, `1d`). Until elapsed, the `releasekit/standing-pr` status check reports `pending` with a countdown. Combined with branch protection on the status check, blocks early merges. Time baseline is `firstUpdatedAt` — the PR's first creation timestamp, preserved across updates. |
-| `minPackages` | (unset) | Minimum distinct packages with releasable changes before a standing PR is created. Below the threshold, an open PR is closed with an explanatory comment and no new PR is created until the threshold is met. |
-| `authorization` | (unset) | Restrict who can steer the standing PR — selection checkboxes, release labels, and merge. See [Securing the standing PR](#securing-the-standing-pr). Omit for today's behavior (anyone with the GitHub permission GitHub itself requires for each action). |
-| `primaryPackages` | `[]` | Render the selection checklist as **release units**: declare the driver packages (globs or exact names) and each shows as a parent row with its coupled group-mates and changed prerequisites nested beneath, so one toggle holds back the whole unit. Empty → flat per-package list. See **Ad-hoc package selection** below. |
-| `selection` | `streamlined` | How units render when `primaryPackages` is set. `streamlined`: one checkbox per primary, coupled members read-only in a collapsed pane, a held-back primary cascades to its whole unit. `granular`: every package keeps its own checkbox nested under its primary, no cascade. Ignored when `primaryPackages` is empty. |
+`mergeMethod` applies to `releasekit standing-pr merge`, not GitHub's merge button. To enforce squash there too, allow only squash merging in the repository's settings.
 
 ### Securing the standing PR
 
@@ -384,7 +254,7 @@ The standing PR is a **release-control surface**, not just a PR. Its release lab
 
 So control is enforced in two places:
 
-- **Selection + release labels** — enforced *in code* by ReleaseKit, because GitHub can't. The manifest comment is authoritative; an unauthorized edit to the checkboxes or release labels is ignored and reconciled back to the manifest on the next update (the box re-ticks, the rogue label is removed, a notice is posted). This is opt-in hardening for teams that delegate triage.
+- **Selection + release labels** — enforced *in code* by ReleaseKit, because GitHub can't. The next update, whatever triggers it, reverts an unauthorized edit to the checkboxes or release labels and posts a notice; [Who can change what](../../../docs/standing-pr-body.md#who-can-change-what) has the rules. This is opt-in hardening for teams that delegate triage.
 - **Merge (= publish)** — enforced by a **GitHub branch ruleset** (the primary gate, since merge is the privileged action) plus a publish-time **author check** (`enforceMergeAuthor`, defense-in-depth behind the ruleset).
 
 #### The `authorization` config
@@ -403,13 +273,9 @@ So control is enforced in two places:
 }
 ```
 
-| Field | Default | Purpose |
-|---|---|---|
-| `requiredPermission` | `admin` | Minimum repo permission to steer the standing PR. `admin` \| `maintain` \| `write`. |
-| `allowedActors` | (unset) | Extra actors authorized regardless of permission: GitHub usernames, or `@org/team-slug` to authorize a whole team. |
-| `enforceMergeAuthor` | `true` | Refuse to publish when the merger isn't authorized. Set `false` to rely on the branch ruleset alone. |
+The keys and their defaults are in the [configuration reference](../../../docs/configuration.md#cistandingprauthorization).
 
-Omit `authorization` entirely and ReleaseKit behaves as it always has — anyone with the GitHub permission GitHub requires for each action can perform it.
+Without `authorization`, anyone with the permission GitHub requires for an action can perform it.
 
 #### Who can do what
 
@@ -417,24 +283,35 @@ With `authorization` configured (threshold `admin` shown):
 
 | Action | GitHub requires | With `authorization` configured |
 |---|---|---|
-| Tick/untick a selection checkbox | Triage (edit PR body) | Honored only if the editor is authorized; otherwise reverted to the manifest, with a notice. |
+| Tick/untick a selection checkbox | Triage (edit PR body) | Honored only while the body's last human editor is authorized; otherwise reverted to the manifest, with a notice. |
 | Add/remove a release label (`bump:*`, `scope:*`, `channel:*`, `release:with-prerequisites`) | Triage | Same — unauthorized changes are reverted and a notice posted. |
 | Add/remove a non-release label (`area:*`, …) | Triage | Unaffected — ReleaseKit only reconciles release-control labels. |
-| Merge the standing PR (**= publish**) | Write | Refused at publish if the merger isn't authorized (`enforceMergeAuthor`); the branch ruleset below is the primary gate. |
+| Merge the standing PR (**= publish**) | Write | Refused at publish if the merger isn't authorized or can't be determined (`enforceMergeAuthor`); the branch ruleset below is the primary gate. |
 
 #### Branch rulesets (the merge gate)
 
 The in-code gates keep the *manifest* clean, but the merge itself is a GitHub action — gate it with two **repository rulesets** (Settings → Rules → Rulesets). Create them once, by hand or via your IaC/Terraform; they're repo policy and want an admin to apply deliberately.
 
-> **Rulesets require the right plan.** They're available on **public** repositories on any plan, and on **private** repositories only with **GitHub Pro / Team / Enterprise** — a private repo on Free has no rulesets at all. The **evaluate** (dry-run) enforcement mode mentioned below is **Enterprise-only**.
+> **Rulesets require the right plan.** They're available on **public** repositories on any plan, and on **private** repositories only with **GitHub Pro / Team / Enterprise** — a private repo on Free has no rulesets at all.
 
-**1. Lock the release branch** — target `release/next` (your `ci.standingPr.branch`). Enable **Restrict creations**, **Restrict updates**, and **Restrict deletions** so only bypass actors can write the branch — no one can inject a commit that would then be published.
+**1. Lock the release branch** — target `release/next` (your `ci.standingPr.branch`). Enable **Restrict creations**, **Restrict updates**, and **Restrict deletions** so only bypass actors can write the branch — no one else can inject a commit that would then be published. If the bypass actor is the Actions bot, that includes every workflow: see [The release App](#the-release-app-optional).
 
-> ⚠️ The release bot pushes (and force-pushes) this branch, so it **must** be on the ruleset's *Bypass list* or releases break — ReleaseKit can't infer the bot's identity for you. **Add the bot as a bypass actor before the ruleset goes `active`.** On **GitHub Enterprise** you can instead create it in **evaluate** (dry-run) mode first and confirm in the repo's *rule insights* that the bot isn't tripped, then switch to active — but **evaluate mode is Enterprise-only**, so on every other plan add the bypass actor first and create the ruleset directly as `active`. (A bypass actor's force-push is not blocked by the lock, so the standing-PR refresh keeps working.)
+> ⚠️ The release bot pushes (and force-pushes) this branch, so it **must** be on the ruleset's *Bypass list* or releases break — ReleaseKit can't infer the bot's identity for you. **Add the bot as a bypass actor before the ruleset goes `active`.** On GitHub Enterprise you can also create it in **evaluate** (dry-run) mode first, and check in *rule insights* that the bot isn't blocked. (A bypass actor's force-push is not blocked by the lock, so the standing-PR refresh keeps working.)
 
-**2. Require review on the default branch** — target `main` (or `~DEFAULT_BRANCH`). Enable **Require a pull request before merging** (≥ 1 approval), **Block force pushes**, and **Restrict deletions**. Since merging the standing PR is the publish, this gates the publish behind review.
+**2. Require review on the default branch** — target `main` (or `~DEFAULT_BRANCH`). Enable **Require a pull request before merging** (≥ 1 approval), **Block force pushes**, and **Restrict deletions**. Since merging the standing PR is the publish, this gates the publish behind review. Don't rely on "≥ 1 approval" alone: see [Workflow token approvals](#workflow-token-approvals) for the settings to add.
 
 **Mapping `allowedActors` to ruleset bypass actors:** a `@org/team-slug` entry maps to a **Team** bypass actor and a plain **username** maps to a **User** bypass actor — add either to the ruleset's *Bypass list*. (GitHub also exposes repository **roles** and **Apps**, which is how a bot running as a GitHub App or the Actions bot is exempted.) Always keep org/repo admins on the bypass list so you can't lock yourself out.
+
+#### Workflow token approvals
+
+The [example workflow](../../../examples/ci/standing-pr/standing-pr.yml) creates the standing PR with `GITHUB_TOKEN`, which needs **Allow GitHub Actions to create and approve pull requests**, and that one toggle covers approving too. With it on, **any** workflow's `GITHUB_TOKEN` can approve a pull request, and that approval counts toward ruleset 2's "≥ 1 approval" for any PR that `github-actions[bot]` didn't author. A write collaborator could push a branch whose workflow approves their own feeder PR. Once it merges, it ships in the next standing release, whose diff shows only version and changelog updates, or straight away if it carries `release:immediate`.
+
+So in ruleset 2, also enable:
+
+- **Require review from Code Owners.** A workflow token isn't a code owner. The rule only covers paths in `CODEOWNERS`, so give it a `*` rule naming an owner with write access, such as `* @acme/maintainers`. A later pattern overrides `*` for its paths, so every pattern needs such an owner.
+- **Dismiss stale pull request approvals when new commits are pushed**, so a code owner's approval doesn't carry over to commits pushed after it. Each standing-PR update, including the hourly scheduled run, pushes a new commit and can dismiss the standing PR's approval too, so approve it just before merging.
+
+None of this applies to a ruleset's bypass actors. With the example's `GITHUB_TOKEN`, `release:immediate` needs GitHub Actions as one on ruleset 2, which opens the bypass to every workflow and voids the settings above. [The release App](#the-release-app-optional) avoids that.
 
 #### Token caveats
 
@@ -443,237 +320,45 @@ The in-code gates keep the *manifest* clean, but the merge itself is a GitHub ac
 
 ### Workflow
 
-`standing-pr.yml` runs alongside any existing release workflow:
+Copy `standing-pr.yml` from [`examples/ci/standing-pr`](../../../examples/ci/standing-pr/standing-pr.yml); [its README](../../../examples/ci/standing-pr/README.md) lists the six jobs and what fires each. The triggers:
 
 ```yaml
-# .github/workflows/standing-pr.yml
-# Requires: "Allow GitHub Actions to create and approve pull requests"
-# enabled at Settings → Actions → General → Workflow permissions.
-name: Standing Release PR
-
 on:
   push:
     branches: [main]
   pull_request:
-    # closed: publish on merge. labeled/unlabeled: apply bump/scope/channel override labels to
-    # the OPEN standing PR immediately (#336); also the release:retry path on the merged PR.
-    # edited: a maintainer ticked/unticked packages in the PR's selection region — re-run so the
-    # held-back set applies (the bot's own body edits are filtered by the sender guard below).
-    types: [closed, labeled, unlabeled, edited]
+    types: [labeled, unlabeled, edited]
     branches: [main]
   schedule:
-    - cron: '0 * * * *'  # Hourly — re-evaluates minAge status check as time passes
-
-concurrency:
-  # Rapid checkbox toggles each fire a separate `edited` event — route a maintainer's edits to a
-  # per-PR group that cancels in-progress runs, so a flurry of ticks collapses to one rebuild of the
-  # latest selection. Everything else — push / schedule / merge, AND the bot's own body edits (the
-  # processing banner + the rebuilt body, which are `edited` from a Bot sender) — stays on the stable
-  # shared group with cancelling OFF, so a bot edit never cancels the run doing the work and a queued
-  # publish dispatch is never dropped. The `sender.type != 'Bot'` guard is what keeps the two apart.
-  group: ${{ (github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.sender.type != 'Bot') && format('standing-release-pr-edit-{0}', github.event.pull_request.number) || 'standing-release-pr' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.sender.type != 'Bot' }}
-
-permissions:
-  contents: write
-  pull-requests: write
-  id-token: write
-  statuses: write
-
-jobs:
-  update-release-pr:
-    name: Update Release PR
-    # push/schedule rebuild the PR; a label change or selection-region edit on the OPEN standing PR
-    # re-runs the update so bump/scope/channel overrides and held-back packages take effect within
-    # seconds. `state == 'open'` keeps this off the merged-PR label events that drive publish/retry.
-    # The `sender.type != 'Bot'` guard is load-bearing for `edited`: the update rewrites the PR body
-    # (an `edited` event), so without it the bot would re-trigger forever. Match on type, not a
-    # hardcoded `github-actions[bot]` login, so a custom GitHub App token (its own `*[bot]` login) is
-    # filtered too. The `release/` prefix is hardcoded (workflow `if` can't read config) — in-step config is authoritative.
-    if: >-
-      github.event_name == 'push' ||
-      github.event_name == 'schedule' ||
-      (
-        github.event_name == 'pull_request' &&
-        (
-          github.event.action == 'labeled' ||
-          github.event.action == 'unlabeled' ||
-          github.event.action == 'edited'
-        ) &&
-        github.event.pull_request.state == 'open' &&
-        startsWith(github.event.pull_request.head.ref, 'release/') &&
-        github.event.sender.type != 'Bot'
-      )
-    runs-on: ubuntu-latest
-    steps:
-      # Post an instant "updating…" banner so a maintainer who just ticked a checkbox (or changed a
-      # label) knows the change was received while the slower rebuild runs. Reactive events only; runs
-      # BEFORE checkout so it lands within seconds. `standing-pr update` regenerates the body from
-      # scratch, so the banner self-clears on success; the failure step below strips it if the run dies
-      # first. Idempotent — skips if a banner is already present.
-      - name: Acknowledge the update in progress
-        if: github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          BODY=$(gh api "repos/$REPO/pulls/$PR" --jq '.body // ""')
-          case "$BODY" in
-            *'<!-- releasekit-processing -->'*) echo "Banner already present — skipping"; exit 0 ;;
-          esac
-          BANNER=$'<!-- releasekit-processing -->\n> 🔄 **Updating the release PR** to reflect your change… ([run details]('"$RUN_URL"$'))\n<!-- releasekit-processing-end -->'
-          NEWBODY=$(printf '%s\n\n%s' "$BANNER" "$BODY")
-          gh api --method PATCH "repos/$REPO/pulls/$PR" -f body="$NEWBODY" >/dev/null
-
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          token: ${{ github.token }}
-
-      - uses: pnpm/action-setup@v6
-
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          cache: pnpm
-          registry-url: 'https://registry.npmjs.org'
-
-      - run: pnpm install --frozen-lockfile
-
-      - name: Configure git
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-      - run: pnpm exec releasekit standing-pr update
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          # Uncomment the env var matching your notes.releaseNotes.llm.provider.
-          # Without it, LLM enhancement falls back to ungrouped output.
-          # OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          # ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          # OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
-
-      # On success the regenerated body already omits the banner; only a run that ended before the
-      # rebuild leaves it behind. Strip the marker region so it doesn't linger as a false "in progress".
-      # `cancelled()` too — a manual cancel (or a superseded reactive run) also skips the rebuild.
-      - name: Clear the in-progress banner if the update didn't finish
-        if: (failure() || cancelled()) && github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          BODY=$(gh api "repos/$REPO/pulls/$PR" --jq '.body // ""')
-          CLEANED=$(printf '%s' "$BODY" | sed '/<!-- releasekit-processing -->/,/<!-- releasekit-processing-end -->/d')
-          gh api --method PATCH "repos/$REPO/pulls/$PR" -f body="$CLEANED" >/dev/null
-
-  publish-release:
-    name: Publish Release
-    # action == 'closed' matters: with `labeled` subscribed above, a label added to the
-    # already-merged standing PR would otherwise re-match this job and publish unvalidated.
-    if: >
-      github.event_name == 'pull_request' &&
-      github.event.action == 'closed' &&
-      github.event.pull_request.merged == true &&
-      startsWith(github.event.pull_request.head.ref, 'release/')
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          token: ${{ github.token }}
-
-      - uses: pnpm/action-setup@v6
-
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          cache: pnpm
-          registry-url: 'https://registry.npmjs.org'
-
-      - run: pnpm install --frozen-lockfile
-
-      - name: Configure git
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-      - run: pnpm exec releasekit standing-pr publish
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          # With OIDC trusted publishing (recommended) NODE_AUTH_TOKEN is
-          # unnecessary. With token-based npm auth, uncomment the next line:
-          # NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-  # Maintainer-invoked retry after a partial-publish failure: apply `release:retry` to the
-  # MERGED standing PR (label events fire on closed PRs). Publishing is idempotent — versions
-  # already on the registry are skipped, and tags / GitHub releases are only created once the
-  # publish succeeds — so the retry completes exactly what the failed run left unfinished.
-  retry-publish:
-    name: Retry Publish
-    if: >
-      github.event_name == 'pull_request' &&
-      github.event.action == 'labeled' &&
-      github.event.label.name == 'release:retry' &&
-      github.event.pull_request.merged == true &&
-      startsWith(github.event.pull_request.head.ref, 'release/')
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          token: ${{ github.token }}
-          ref: main  # the standing PR's branch is deleted on merge; publish from main
-
-      - uses: pnpm/action-setup@v6
-
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          cache: pnpm
-          registry-url: 'https://registry.npmjs.org'
-
-      - run: pnpm install --frozen-lockfile
-
-      - name: Configure git
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-      - run: pnpm exec releasekit standing-pr publish --pr ${{ github.event.pull_request.number }}
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          # Same auth note as publish-release above.
-          # NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      # Remove the label so each application is exactly one retry; re-apply to retry again.
-      - name: Remove retry label
-        if: always()
-        run: gh api -X DELETE "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/labels/release%3Aretry" || true
-        env:
-          GH_TOKEN: ${{ github.token }}
+    - cron: '0 * * * *' # advances the minAge status check as time passes
+  workflow_dispatch:
+    inputs:
+      pr: # a merged standing PR to publish again; empty runs an update
+      edited: # cancel the update in progress
 ```
 
-> **Using npm?** Drop the `pnpm/action-setup` step, set `cache: npm` on `setup-node`, and replace `pnpm install --frozen-lockfile` with `npm ci` and `pnpm exec` with `npx`.
+Every job that writes runs on `main`, in [the release environment](#the-release-environment). Label and checkbox changes on the open standing PR, and `release:retry` on the merged one, reach `main` through the `relay` job, which adds a few seconds.
+
+The jobs use two concurrency groups, and GitHub replaces a group's queued job with any newer one. The rebuilds (`update` and `reconcile`) share one, which is safe because an update gives the same result whatever started it. `release` and `immediate` share the other, so no update can replace a queued release. A newer push's `release` run can replace the merge's and still publish it, because a push's `release` publishes the merged standing PR still waiting for its tags.
+
+`release` runs `standing-pr resolve` to find the standing PR and its merge commit, then checks that commit out before it installs and publishes, so later commits on `main` never ship under the release's version. `standing-pr publish` refuses any other checkout.
 
 ### How it works
 
-1. **Update → PR:** On every push to `main`, `standing-pr update` runs a dry-run version analysis against commits since the last release tag. If there are releasable changes, it force-resets `release/next` from `main`, writes the version bumps and regenerated changelog/release notes, force-pushes, and creates or updates the standing PR with the version table and notes.
-2. **Merge → publish:** Maintainers merge the standing PR when ready. The `pull_request.closed` trigger fires `standing-pr publish`, which reads the release manifest from the bot's PR comment and publishes the packages. It does not re-run the version-bump computation, but it does **validate the manifest against the merged source** before publishing anything (see **Manifest integrity** below), so the publish reflects exactly what was reviewed and merged.
+1. **Update → PR:** On every push to `main`, `standing-pr update` runs a dry-run version analysis of the commits since each package's last release. If there are releasable changes, it force-resets `release/next` from `main`, writes the version bumps and regenerated changelogs, force-pushes, and creates or updates the standing PR with the version table and notes.
+2. **Merge → publish:** Maintainers merge the standing PR when ready. The merge's push to `main` starts the `release` job, which checks out the merge commit, reads the release manifest from the bot's PR comment and publishes the packages. It does not re-run the version-bump computation, but it does **validate the manifest against the merged source** before publishing anything (see **Manifest integrity** below), so the publish reflects exactly what was reviewed and merged. The `reconcile` job then runs `standing-pr update --reconcile`, so prereleases that just shipped are offered for graduation without waiting for the next push.
 3. **Recurring re-evaluation:** The hourly `schedule` trigger re-runs `update`, which is essentially free when nothing has changed but advances the `minAge` countdown so the status check transitions from `pending` to `success` as time passes.
+
+Release notes go to the GitHub release only: `notes.releaseNotes.file` isn't supported in standing-PR mode.
 
 Use `release:graduate` and `channel:prerelease` labels on **the standing PR itself** to control release type during merge.
 
 ### Lifecycle and edge cases
 
-- **No releasable commits since last release:** the standing PR is closed with an explanatory comment. It reopens automatically when releasable commits land.
-- **Dependabot and other `chore` commits:** trigger the workflow but are not releasable on their own under the conventional preset. If other releasable commits already exist since the last release, the dependabot changes are bundled into the existing standing PR. If not, the workflow noops — no PR is created from dependabot alone.
-- **Coexistence with label-driven releases:** safe by design. The label-driven path publishes immediately and writes a `chore: release …` commit (with `[skip ci]`) which the standing PR's skip-pattern guard (`release.ci.skipPatterns`, default `["chore: release "]`) recognises and skips. The standing PR resets fresh from `main` on the next non-release commit.
+- **No releasable commits since last release:** the standing PR is closed with an explanatory comment. A new one opens when releasable commits land. While any package is on a prerelease line, it stays open with only graduation rows instead, and its status check stays `pending` until one is ticked.
+- **A release still publishing:** an update waits while `main` holds a release whose tags aren't on the remote yet, so it can't bump on top of the untagged versions. The `reconcile` job rebuilds the standing PR once they exist. An update goes ahead anyway if that release's publish posted a failure report, or, with a warning, two hours after it landed.
+- **Dependabot and other `chore` commits:** trigger the workflow. Under `conventionalcommits` (the default) they aren't releasable on their own: they join an existing standing PR, or the workflow no-ops. Under `angular`, which releases at least a patch for any commit, they open a standing PR proposing a patch.
+- **Coexistence with label-driven releases:** safe by design. The label-driven path publishes immediately and writes a `chore: release …` commit, with a CI-skip marker, which the standing PR's skip-pattern guard (`release.ci.skipPatterns`, default `["chore: release "]`) recognises, so that commit's push doesn't update the standing PR. The `reconcile` job rebuilds the standing PR instead, and once the release is tagged, scheduled runs, label changes and checkbox edits update it as usual.
 - **CI concurrency caveat:** if `ci.yml` uses `cancel-in-progress: true` on the `main` branch concurrency group, sequential merges will cancel each other's CI. Any release workflow gated on `workflow_run` completion will then silently skip for the cancelled run. Use a per-SHA group for push events:
 
   ```yaml
@@ -683,7 +368,7 @@ Use `release:graduate` and `channel:prerelease` labels on **the standing PR itse
   ```
 
   Each main-branch SHA gets its own group (so nothing is cancelled), while PR runs still cancel on new pushes.
-- **Status check `releasekit/standing-pr`:** posted on the release branch HEAD after each update. States: `success` (ready to merge), `pending` (one or more gates not yet satisfied — typically `minAge`). Configure as a required check in branch protection on the standing PR's base branch if you want gates enforced at merge time.
+- **Status check `releasekit/standing-pr`:** posted on the release branch HEAD after each update. States: `success` (ready to merge), `pending` (one or more gates not yet satisfied — typically `minAge`). Configure as a required check in branch protection on the standing PR's base branch if you want gates enforced at merge time. Requiring it also stops a merge landing before its manifest is written.
 
 ### Keeping CI off the standing PR
 
@@ -708,17 +393,16 @@ Skipping entirely is the recommended default — the merge to `main` re-runs CI 
 
 ### In-progress feedback
 
-Ticking a checkbox or changing a label on the standing PR re-runs `standing-pr update`, which takes a minute or two (checkout → install → rebuild). To avoid a silent wait, the template posts an **in-progress banner** to the top of the PR body within seconds of the change:
+Ticking a checkbox or changing a label on the standing PR re-runs `standing-pr update`, which takes a minute or two (relay → checkout → install → rebuild). To avoid a silent wait, the example workflow passes `--ack`, so the update posts an **in-progress banner** to the top of the PR body as soon as it finds the standing PR:
 
 > 🔄 **Updating the release PR** to reflect your change… ([run details](#))
 
-Mechanics (all in `standing-pr.yml`, no config):
+- **Reactive events only.** The banner goes up on `workflow_dispatch` runs, which is how the relay delivers label and checkbox changes; push and schedule updates aren't interactive. It lands after the relay, checkout and install, not within seconds.
+- **Self-clearing.** A successful rebuild regenerates the body without the banner. A run that fails or exits without rewriting the body removes its banner on the way out. A cancelled run can't: the run that cancelled it replaces the banner with its own and clears that.
+- **One per PR.** The banner's marker carries the run ID: a run replaces any banner already in the body, and only ever clears its own.
+- **Best-effort.** A failed banner read or write warns and never fails the update. The banner is still a body edit, so a tick saved between its read and write can be lost.
 
-- **Fast.** The banner is a plain `gh api` step that runs *before* checkout/install, so it lands ~10–15s after the runner starts (the spin-up floor — an Actions job can't react instantly the way a native GitHub App can). It's on reactive events only; push/schedule updates aren't interactive.
-- **Self-clearing.** `standing-pr update` regenerates the PR body from scratch, so a successful update drops the banner automatically. A dedicated `if: failure()` step strips it if the run dies before the rebuild, so it never lingers as a false "in progress".
-- **Idempotent.** The step skips if a banner is already present, so rapid re-triggers don't stack it.
-
-Rapid checkbox toggles are also **collapsed**: the workflow's `concurrency` routes a maintainer's `edited` events to a per-PR group with `cancel-in-progress: true`, so ticking several packages in a row cancels the superseded rebuilds and only the latest selection is applied. The group is sender-aware — the bot's *own* body edits (the banner and the rebuilt body are `edited` events too) stay on the stable non-cancelling group, so they never cancel the run doing the work; push/schedule/merge events stay there too (a cancelled publish dispatch could drop a release).
+Rapid checkbox toggles are also **collapsed**: a checkbox edit's run cancels the rebuild in progress, so only the latest selection is rebuilt.
 
 ### Label semantics in standing-pr mode
 
@@ -730,7 +414,7 @@ Labels behave differently in standing-pr mode than in direct mode. There are two
 
 **2. The standing PR itself** — labels are the **canonical override surface**.
 
-A maintainer can edit labels directly on the standing PR (via the GitHub UI or `gh pr edit <n> --add-label bump:major`). Adding or removing a label re-runs `standing-pr update` immediately (the `pull_request` `labeled`/`unlabeled` trigger), so the recomputed version table and status check reflect the new labels within seconds — no waiting for the next push or the hourly cron. The update reads those labels and applies them as overrides:
+A maintainer can edit labels directly on the standing PR (via the GitHub UI or `gh pr edit <n> --add-label bump:major`). Adding or removing a label starts an update (the relay dispatches it on `main`), so the version table and status check reflect it within a minute or two. The labels override the commits:
 
 | Label on standing PR | Effect |
 |---|---|
@@ -744,19 +428,41 @@ Conflicts (e.g. both `bump:patch` and `bump:major`) surface as a `pending` `rele
 
 The `standing-pr update` workflow **preserves maintainer-added labels across runs** — labels you add stick until you remove them.
 
-**Ad-hoc package selection.** The standing PR body carries a **Packages to release** checklist — one ticked row per changed package. Untick a package to hold it back from the next release and save; the `edited` trigger re-runs `standing-pr update`, which excludes it from the version bump entirely (no orphan version lands on `main`) and records the held-back set in the manifest. The choice survives later pushes — a held-back package re-renders as an unticked row until you re-tick it. The package each row refers to is read from its `<!-- rk-sel:… -->` marker comment, so keep those intact. Unticking a member of an `independent` group, or a prerequisite still needed by a ticked target, surfaces a ⚠️ warning in the body; members of a lockstep (`fixed`/`linked`) group can't be held back individually and re-tick automatically. (Sync releases ship atomically and carry no checklist.) When a standing PR mixes maturities, the checklist splits into a **Stable** section (advancing on `latest`) and a **Prereleases** section (each row showing the pre-release dist-tag it advances on, e.g. `next`); a single-channel PR shows one flat list. Checkboxes are one of three release-coordination mechanisms — see the [release taxonomy](../../../docs/release-taxonomy.md) for how selection composes with groups and prerequisites.
+**Ad-hoc package selection.** With `version.sync: false`, the standing PR body carries a **Packages to release** checklist, with a ticked row per changed package. Untick a package to hold it back: the update leaves it out of the version bump, and it stays held back until you re-tick it.
+
+- **Markers.** Each row's package is read from its `<!-- rk-sel:… -->` marker comment, so keep those intact.
+- **Groups.** Members of a lockstep (`fixed`/`linked`) group can't be held back individually and re-tick automatically.
+- **Warnings.** A ⚠️ in the body flags an untick that splits a release: a member of an `independent` group, a prerequisite of a ticked target, or a runtime dependency (npm `dependencies`/`peerDependencies`, a Cargo `path` dependency) of a package that's still releasing.
+- **Mixed maturities.** When a standing PR has both, the checklist splits into **Stable** and **Prereleases** sections. Each prerelease row shows its dist-tag, e.g. `next`.
+
+The [release taxonomy](../../../docs/release-taxonomy.md) explains how selection combines with groups and prerequisites.
+
+**Graduation rows.** A package on a prerelease line with nothing queued gets an unticked **graduate to stable** row. Tick it and merge to publish its stable base version (`1.1.0-next.3` → `1.1.0`), with a changelog from the last stable tag.
+
+- To offer them right after a release, run `standing-pr update --reconcile` (or `refresh-after-release`) after every standing-PR publish, as the example's [`reconcile` job](../../../examples/ci/standing-pr/standing-pr.yml) does. Otherwise they [appear only at the next update](../../../docs/troubleshooting.md#graduation-rows-dont-appear-after-a-release).
+- A `fixed` or `linked` group graduates together: ticking or unticking any member's row or toggle moves the whole group. A `linked` group's members with nothing queued stay on their prerelease, and get a row once the others are released. In an `independent` group, a tick graduates only that package.
+- Once the package has queued changes it's a prerelease row again, and a tick given before they arrived lapses. To graduate it with the changes, tick the **graduate to stable** toggle under its row, or add `graduate:<package>`. In `streamlined` mode, a member its primary's toggle doesn't cover shows the label to add instead. If the changes need a bigger bump than the line's base (a breaking change on `1.1.0-next.N`), the status check holds the PR and names the package.
+- A sync release on a prerelease line gets one **graduate to stable** checkbox under the release version instead, whether or not changes are queued.
+- Graduation rows don't count toward `minPackages`: below it, the PR offers only them and holds the queued changes back.
+- A PR showing only unticked graduation rows hasn't started its `minAge` wait. It starts when a row is ticked or changes arrive.
 
 **Private packages are never released.** Packages marked `"private": true` — test apps, examples, internal fixtures — are excluded from the release set automatically: they never appear in the selection checklist or the changelog, and need no `version.skip` entry. (Cargo `publish = false` and pub `publish_to: none` are skipped the same way.) Set [`version.includePrivate`](../../../docs/configuration.md#version) to `true` only if you deliberately version a private package for internal tracking.
 
-**Release units (`primaryPackages`).** In a service-shaped monorepo you usually think *"release the tauri service and whatever ships with it,"* not package-by-package. Set [`ci.standingPr.primaryPackages`](../../../docs/configuration.md#cistandingpr) to the driver packages (globs or exact names) and the checklist renders **release units**: each primary becomes a parent row with its coupled group-mates and changed prerequisites nested beneath. In the default **`streamlined`** mode you toggle one checkbox per primary — its coupled members show as read-only bullets in a collapsed pane, and unticking the primary cascades to hold back the whole unit (a member shared by two primaries keeps releasing until *both* its owners are held). A primary still anchors its unit even when it isn't bumping — common under `linked` groups, where a plugin-only change still shows the service as the parent, marked `— no change`. Switch `selection` to **`granular`** to keep an individual checkbox on every package (nested under its primary, no cascade). A changed package that is neither a primary nor one of their coupled members still renders as its own top-level checkbox — units only collapse known hierarchies, never hide a package. Enabling `primaryPackages` on an existing standing PR re-seeds the checklist on the next run; a coupled member you'd held back is escalated to holding its whole unit, so nothing you held back slips out.
+**Release units.** In a service-shaped monorepo you usually think *"release the tauri service and whatever ships with it,"* not package-by-package. Set [`version.primaryPackages`](../../../docs/configuration.md#version) to the packages users install (globs or exact names) and the checklist renders **release units** (except with `version.sync: true`, where everything releases together): each primary becomes a parent row with its coupled group-mates and changed prerequisites nested beneath. In the default **`streamlined`** mode you toggle one checkbox per primary — its coupled members show as read-only bullets in a collapsed pane, and unticking the primary cascades to hold back the whole unit (a member shared by two primaries keeps releasing until *both* its owners are held). A primary still anchors its unit even when it isn't bumping — common under `linked` groups, where a plugin-only change still shows the service as the parent, marked `— no change`. Switch `ci.standingPr.selection` to **`granular`** to keep an individual checkbox on every package (nested under its primary, no cascade). A changed package that is neither a primary nor one of their coupled members still renders as its own top-level checkbox — units only collapse known hierarchies, never hide a package. Enabling `version.primaryPackages` on an existing standing PR re-seeds the checklist on the next run; a coupled member you'd held back is escalated to holding its whole unit, so nothing you held back slips out.
 
-**Staleness guard.** The manifest records the override labels it was computed under. If the standing PR's labels are changed and it's merged before the triggered update re-runs (a narrow race), `standing-pr publish` detects that the merged PR's override labels no longer match the manifest and **refuses to publish** rather than shipping a release the labels no longer describe — re-run `standing-pr update` and merge again (or apply the retry label after updating). So a mismatched manifest can never be released, even though merge itself isn't blocked.
+**Staleness guard.** The manifest records the override labels it was computed under. If the standing PR's labels are changed and it's merged before the triggered update re-runs (a narrow race), `standing-pr publish` detects that the merged PR's override labels no longer match the manifest and **refuses to publish** rather than shipping a release the labels no longer describe. So a mismatched manifest can never be released, even though merge itself isn't blocked. See [A refused publish](../../../docs/troubleshooting.md#a-refused-publish) for what to do next.
 
-**Manifest integrity.** The manifest comment is the plan `standing-pr publish` acts on, and a repo write-access actor can edit a PR comment — so the publish never trusts it verbatim. Before creating any tag or touching any registry it: (1) **recomputes and compares** — reads each package's actual version from the merged commit (the reviewed-and-merged source of truth) and refuses if the manifest names a package the workspace doesn't have, a version that doesn't match the merged source, or a consumer tag that encodes no published version; (2) **schema-validates** the decoded manifest, requiring an exact known `schemaVersion` and rejecting a malformed or oversized payload; and (3) **author-binds** — requires the manifest comment to have been written by the bot/app identity, so a human-authored or pre-seeded comment carrying the marker is never adopted or trusted. Combined with the merge-author gate (`ci.standingPr.authorization`) and a branch-protection ruleset on the release branch, this closes the path where an insider edits the hidden manifest to smuggle an arbitrary `package@version` to a registry under the project's identity.
+**Manifest integrity.** Anyone with write access can edit a PR comment, so `standing-pr publish` doesn't trust the manifest as written. Before it tags or publishes anything, it checks that:
+
+- every package, file, version and tag in the manifest matches the merged source;
+- the manifest is well formed and has a known schema version;
+- the bot that opened the standing PR wrote it, and nobody else made its latest edit.
+
+With the merge-author gate (`ci.standingPr.authorization`) and the [branch rulesets](#branch-rulesets-the-merge-gate), this stops someone editing the manifest to publish an arbitrary version under the project's name.
 
 **Why this design**: labels live in one canonical place. There's no question about which feeder PR's bump label "wins" when multiple PRs disagree — there is only the standing PR. Provenance is GitHub's own audit log (`gh pr view <n> --json events`).
 
-> **Graduating to 1.0.0 is opt-in.** Pre-1.0, a conventional breaking change auto-bumps the 0.x minor, not `1.0.0` (see [`version.zeroMajor`](../../../docs/configuration.md#versionzeromajor)). To cut `1.0.0`, add the **`bump:major`** label to the standing PR — an explicit override always graduates.
+> **Graduating to 1.0.0 is opt-in.** Pre-1.0, a conventional breaking change auto-bumps the 0.x minor, not `1.0.0` (see [`version.zeroMajor`](../../../docs/configuration.md#versionzeromajor)). To cut `1.0.0`, add the **`bump:major`** label to the standing PR — an explicit bump isn't held below 1.0.
 
 #### Bypassing the standing PR for one merge
 
@@ -769,52 +475,57 @@ To ship a single PR directly without queueing it, label it **`release:immediate`
 | `release:immediate` + `scope:foo` | Direct release of only the scoped packages. |
 | `release:immediate` + `channel:prerelease` | Direct prerelease. |
 
-The `immediate-release` job in `standing-pr.yml` handles this:
-1. Runs `releasekit release` (versioning + notes + publish).
-2. Runs `releasekit standing-pr update` to reconcile the standing PR — released packages drop out of the queue, anything still queued stays.
-
-Result: the standing PR is up-to-date by the time the workflow exits — no staleness window.
+In `standing-pr.yml`, the merge's push starts:
+1. `release`, which first publishes any standing release still waiting for its tags.
+2. `immediate`, whose `releasekit release` reads the merged PR and its labels from GitHub, then versions, writes notes and publishes from the pushed commit. The push's own `update` is skipped.
+3. `reconcile`, which runs `standing-pr update --reconcile` — released packages drop out of the queue, anything still queued stays. A plain `standing-pr update` would do nothing here, because HEAD is now a release commit.
 
 #### Retrying a failed publish
 
-If a standing-PR publish fails partway through (some packages on the registry, no tags/GitHub release), add the **`release:retry`** label to the **merged** standing PR. The `retry-publish` job in the workflow template above:
+If a standing-PR publish fails partway through, add the **`release:retry`** label to the **merged** standing PR. The version commit is already on `main`. GitHub Releases are created only after every package succeeds. In per-package mode, tags for packages that published may already be on the remote — do not delete them. In the example:
 
-1. Validates via its `if` guard that the PR is a merged standing PR and the label is `release:retry` — note the guard hardcodes the label name (workflow `if` expressions can't read releasekit config), so renaming the label via `ci.labels.retry` requires updating the guard to match.
-2. Re-runs the manifest-driven publish for that PR (`standing-pr publish --pr <n>`) — idempotent, so it re-publishes only the packages that did not land, then pushes tags and creates GitHub releases.
-3. Removes the label, so each application is exactly one retry; re-apply it to retry again.
+1. The `relay` job checks that the PR is a merged standing PR and the label is `release:retry`, then dispatches the workflow on `main` with the PR's number. Its guard hardcodes the label name (workflow `if` expressions can't read releasekit config), so renaming the label via `ci.labels.retry` requires updating the guard, and the `release` job's step that removes the label, to match.
+2. The `release` job checks out the PR's merge commit and re-runs the manifest-driven publish for that PR (`standing-pr publish --pr <n>`) — idempotent, so it re-publishes only the packages that did not land, then pushes tags and creates GitHub releases. It then removes the label, so each application is exactly one retry; re-apply it to retry again.
+3. The `reconcile` job runs `standing-pr update --reconcile`, rebuilding the standing PR now the release's tags exist.
 
-Applying the label to a non-standing or unmerged PR simply doesn't match the job's guard — nothing runs. A successful retry resolves the partial-publish failure report and clears the supersede warning from the next standing PR. Full recovery walkthrough: [Recovering from a failed publish](../../../docs/troubleshooting.md#recovering-from-a-failed-publish). (For reference, releasekit's own repo implements the same flow as a standalone [`release-retry.yml`](../../../.github/workflows/release-retry.yml) that dispatches its release workflow — useful if your publish runs in a separate dispatchable workflow.)
+To retry without the label, run the workflow on `main` with the PR's number as its `pr` input.
+
+A publish that refused the manifest usually can't be retried this way; its failure report says whether it can, and otherwise to merge the next standing PR (see [A refused publish](../../../docs/troubleshooting.md#a-refused-publish)).
+
+Applying the label to a non-standing or unmerged PR doesn't match the relay's guard — nothing runs. A successful retry resolves the partial-publish failure report and clears the supersede warning from the next standing PR. Full recovery walkthrough: [Recovering from a failed publish](../../../docs/troubleshooting.md#recovering-from-a-failed-publish).
 
 #### Previewing and editing release notes
 
 By default the standing PR generates only changelogs — LLM release notes are produced at **publish** time, so the workflow never depends on LLM availability on every push. To review and **edit** the release notes *before* merging, label the standing PR **`release:preview-notes`** (configurable via `ci.labels.previewNotes`).
 
 1. Add the label to the standing PR (`gh pr edit <n> --add-label release:preview-notes`).
-2. On the next `standing-pr update` — the next push to `main`, the hourly `schedule`, or a manual re-run of the workflow — releasekit generates LLM release notes into an editable **`## Release Notes`** region in the PR body, with one block per package delimited by `<!-- releasekit-notes:<package> -->` markers.
+2. The update this starts writes LLM release notes into an editable **`## Release Notes`** region in the PR body, with one block per package delimited by `<!-- releasekit-notes:<package> -->` markers.
 3. Edit the prose between the markers directly in the PR description. **Keep the marker comments** — they delimit the region that's read back.
-4. Merge as usual. The edited notes become the GitHub release body, winning per package over freshly generated notes.
+4. Merge as usual. Each package's notes in the region become its GitHub release body, except untouched notes cut at the 8,000-character cap, which are regenerated in full.
 
-Your edits are **preserved across update runs**: notes are generated once when the label is first applied, then carried over (not regenerated) on later pushes — so a push to `main` while you're mid-edit won't clobber your text. A package added to the queue *after* you started gets fresh notes; existing blocks keep your edits. Requires `notes.releaseNotes.llm` configured and the provider secret available to the `update-release-pr` job (same as publish-time generation).
+Untouched notes **refresh when their changes do**: a later update regenerates a package's block only if its changelog entries, its version or the `notes.releaseNotes` config changed. A block you edited is **kept** as written, so a push to `main` while you're mid-edit won't clobber your text. To regenerate an edited block, clear it; the next update fills it again. Requires `notes.releaseNotes.llm` configured and the provider secret available to the `update` job (same as publish-time generation).
 
-This is a standing-pr-only feature — it needs a durable pre-publish artifact (the PR body) to edit. In `direct`/`manual` mode, edit the GitHub Release after it's published instead. (A manual-mode draft-then-dispatch flow is tracked in [#319](https://github.com/goosewobbler/releasekit/issues/319).)
+This is a standing-pr-only feature — it needs a durable pre-publish artifact (the PR body) to edit. In `manual` mode, review the notes in a [release draft](../../../docs/cli.md#draft-then-dispatch-manual-mode). In `direct` mode, edit the GitHub Release, which is a draft by default.
 
-> **Edit race:** a standing-PR update reads the live PR body, merges your edits, and rewrites it. An edit saved in the narrow window between that read and rewrite can be overwritten. Updates are infrequent (push/schedule-driven), so in practice this is rare — re-apply the edit if it happens.
+> **Edit race:** a standing-PR update reads the live PR body, merges your edits, and rewrites it. An edit saved between that read and rewrite is lost. This is rare; re-apply the edit if it happens.
 
 ### Troubleshooting
 
 | Symptom | Cause / fix |
 |---|---|
 | `403 — GitHub Actions is not permitted to create or approve pull requests` | Repo setting not enabled. See [Setup requirements](#setup-requirements). |
-| `OLLAMA_API_KEY is not set. … Returning entries ungrouped.` | LLM secret not passed to the `update-release-pr` job. Add it to the job's `env:` block (or the equivalent for your provider). |
-| `error: too many arguments for 'preview'` | Pre-fix releasekit where `standing-pr` was missing from `cli.ts`. Upgrade `@releasekit/release`. |
-| Standing PR never appears despite merges | Check, in order: (1) the GitHub repo setting; (2) the head commit doesn't match `release.ci.skipPatterns`; (3) there are releasable conventional commits (`feat:`, `fix:`) since the last tag; (4) the `update-release-pr` job logs — they print the dry-run version output. |
-| Standing PR keeps closing immediately | `minPackages` is set higher than the current change count. Either lower the threshold or wait for more package changes to accumulate. |
+| `OLLAMA_API_KEY is not set`, or `LLM setup failed: … API key not configured` | LLM secret not passed to the job generating the notes: `release` and `immediate`, or `update` and `reconcile` for `release:preview-notes`. Add it to the job's `env:` block (or the equivalent for your provider). |
+| Standing PR never appears despite merges | Check, in order: (1) the GitHub repo setting; (2) the head commit doesn't match `release.ci.skipPatterns`; (3) there are releasable conventional commits (`feat:`, `fix:`) since the last release; (4) the `update` job logs — they print the dry-run version output. |
+| Standing PR keeps closing, or shows only graduation rows while changes are queued | `minPackages` is set higher than the current change count. Either lower the threshold or wait for more package changes to accumulate. |
 | Every standing-PR update re-runs my whole build matrix | Your CI triggers on `pull_request` and isn't exempting the release branch. Add a head-ref guard — see [Keeping CI off the standing PR](#keeping-ci-off-the-standing-pr). `[skip ci]` can't be used here (it would suppress publish on merge). |
 | Standing PR ignores my `bump:*` label on a feeder PR | By design — feeder labels are advisory in standing-pr mode. Add the label to the standing PR itself, or use `release:immediate` to bypass the queue. |
 | Standing PR shows `pending` status `Conflicting bump labels…` | Two conflicting labels on the standing PR (e.g. `bump:patch` + `bump:major`). Remove one and re-run `standing-pr update`. |
-| Added `release:preview-notes` but no notes appear | The region is written on the next `standing-pr update` (push to `main`, the hourly `schedule`, or a manual re-run) — not the instant the label is applied. Also confirm `notes.releaseNotes.llm` is set and the provider secret reaches the `update-release-pr` job. |
+| Update fails with `Release manifest comment is N characters, too long for GitHub's 65536-character comment limit` | The release's changelogs are too long to store on the PR, usually from graduating many packages at once. Untick some graduation rows or packages and release them in batches. |
+| Added `release:preview-notes` but no notes appear | Adding the label starts an update, which takes a minute or two. Check that its `relay` and `update` jobs ran. Also confirm `notes.releaseNotes.llm` is set and the provider secret reaches the `update` job. |
 | Edited release notes didn't ship | Confirm you edited *inside* the `<!-- releasekit-notes:<package> -->` markers and left them intact — content outside the markers isn't read back. |
 | Force-push to `release/next` fails | Branch is protected. Remove protection on the release branch, or grant the bot bypass. |
+| A job fails with `Branch "…" is not allowed to deploy to release` | The workflow was dispatched on another branch. Run it on `main`. |
+| Publish refuses a manifest posted by the App, not by the bot that opened the PR | The App was added while a standing PR was open. Close it; the next update opens a new one. See [The release App](#the-release-app-optional). |
 | `minAge` never advances | The hourly `schedule` trigger isn't running. Confirm the workflow has a `schedule:` block and that the repo isn't paused (GitHub disables `schedule` on inactive repos after 60 days). |
 
 ---
@@ -826,8 +537,8 @@ Standing-pr mode handles both batched and one-off releases through a single work
 **How it works:**
 
 - A PR merged **without** `release:immediate` → `standing-pr update` accumulates the change into the standing PR. Any `bump:*` / `scope:*` / `channel:*` labels on the feeder PR are advisory only (see [Label semantics](#label-semantics-in-standing-pr-mode) above).
-- A PR merged **with** `release:immediate` → the `immediate-release` job in `standing-pr.yml` runs `releasekit release` directly (honouring companion `bump:*` / `scope:*` / `channel:*` labels), then chains `standing-pr update` to reconcile the standing PR.
-- The standing PR itself only publishes when its own branch (`release/next`) is merged by a maintainer — there's no double-publish risk.
+- A PR merged **with** `release:immediate` → the `immediate` job in `standing-pr.yml` runs `releasekit release` directly (honouring companion `bump:*` / `scope:*` / `channel:*` labels), then the `reconcile` job reconciles the standing PR.
+- The standing PR itself only publishes when its own branch (`release/next`) is merged by a maintainer. `release:immediate` on it doesn't release it a second time: `releasekit release` fails instead.
 
 **Decision guide:**
 
@@ -838,6 +549,9 @@ Standing-pr mode handles both batched and one-off releases through a single work
 | Adjust the standing PR's bump magnitude | Add `bump:major` (etc.) to the standing PR itself; the next update applies it. |
 | Promote **all** accumulated prereleases to stable | Add `release:graduate` to the standing PR and merge it. |
 | Promote **one** prerelease package to stable (others stay prerelease) | Add `graduate:<package>` to the standing PR (e.g. `graduate:@scope/core`); others keep advancing their line. |
+| Promote a prerelease that has nothing queued | Tick its **graduate to stable** row on the standing PR and merge. |
+| Promote a prerelease along with its queued changes | Tick the **graduate to stable** toggle under its row, or add `graduate:<package>`. If the status says the changes need a bigger bump, add `bump:major` (or `bump:minor`) and `channel:prerelease` to start a new line instead. |
+| Graduate a sync release | Tick **graduate to stable** under the release version, or add `release:graduate`. |
 | Retry a publish that failed partway | Add `release:retry` to the **merged** standing PR. |
 
 ---
@@ -847,31 +561,16 @@ Standing-pr mode handles both batched and one-off releases through a single work
 With OIDC, no `NPM_TOKEN` secret is required. The workflow exchanges a GitHub-issued OIDC token for a short-lived npm token at publish time.
 
 **Requirements:**
-- npm `>=9.5.0`
-- Each package must have an **Automation policy** configured at npmjs.com (Settings → Automation policies → add a GitHub Actions OIDC publisher for your repo and workflow)
+- npm 11.5.1 or later, which Node 24 ships. Node 22's npm 10 is too old.
+- Each package must have a **trusted publisher** configured at npmjs.com (package Settings → Trusted publishing → add a GitHub Actions publisher for your repo and workflow, and, for the standing-PR example, the `release` environment)
 
-**Important:** `actions/setup-node` with `registry-url` writes a project `.npmrc` that injects `_authToken=${NODE_AUTH_TOKEN}`. When `NODE_AUTH_TOKEN` is unset, npm resolves this to an empty token and fails with `ENEEDAUTH` instead of falling through to the OIDC exchange. Delete the file before publishing:
+The workflow needs:
 
 ```yaml
 permissions:
   contents: write
   id-token: write    # grants the OIDC token
-
-steps:
-  - uses: pnpm/action-setup@v6
-
-  - uses: actions/setup-node@v6
-    with:
-      node-version: '24'
-      cache: pnpm
-      registry-url: 'https://registry.npmjs.org'
-
-  - run: pnpm install --frozen-lockfile
-
-  - run: pnpm exec releasekit release
-    env:
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      # No NPM_TOKEN needed with OIDC
+  pull-requests: read
 ```
 
 ReleaseKit detects OIDC availability automatically (`npm-auth: auto`). To force it:
@@ -886,107 +585,32 @@ ReleaseKit detects OIDC availability automatically (`npm-auth: auto`). To force 
 
 ---
 
-## pub.dev Publishing (Dart / Flutter)
+## Rust and Dart Publishing
 
-ReleaseKit publishes Dart and Flutter packages to pub.dev. Set `publish.pub.enabled: true` in your config and, if the repo contains Flutter packages, ReleaseKit detects them automatically from the `environment.flutter` key in `pubspec.yaml`.
-
-### OIDC automated publishing (recommended)
-
-pub.dev supports automated publishing without a token if you configure a publisher on the pub.dev package admin page:
-
-1. Go to the package page on pub.dev → **Admin** → **Automated publishing**.
-2. Enable **GitHub Actions publishing** and set the repository, workflow file, and (optionally) environment.
-3. No secret is required — the workflow gets `id-token: write` permission and pub.dev validates the OIDC token at publish time.
-
-```yaml
-permissions:
-  contents: write
-  id-token: write   # required for pub.dev OIDC publishing
-```
-
-ReleaseKit will run `dart pub publish --force` (or `flutter pub publish --force` for Flutter packages) directly. No credential setup step is needed.
-
-### Token-based publishing
-
-If OIDC is not configured, set the `PUB_TOKEN` environment variable. ReleaseKit will run `dart pub token add https://pub.dev --env-var PUB_TOKEN` before publishing.
-
-```yaml
-- run: pnpm exec releasekit release
-  env:
-    GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    PUB_TOKEN: ${{ secrets.PUB_TOKEN }}
-```
-
-### Config
-
-```json
-{
-  "publish": {
-    "pub": {
-      "enabled": true,
-      "publishOrder": ["my_core_package", "my_app_package"]
-    }
-  }
-}
-```
-
-`publishOrder` is optional — use it to control the sequence when packages within the same release have inter-dependencies.
+Crates and Dart packages publish in the same run as npm packages. Each registry needs its own credentials: see [Auth for crates.io](../../../docs/rust.md#auth) and [Auth for pub.dev](../../../docs/dart.md#auth).
 
 ---
 
 ## Prerelease Workflow
 
+The workflow is [`examples/ci/prerelease`](../../../examples/ci/prerelease/prerelease.yml): a manual `workflow_dispatch` with an `identifier` input. Pass the input through `env`, not inline, so the shell never runs it:
+
 ```yaml
-# Manual dispatch for prereleases
-on:
-  workflow_dispatch:
-    inputs:
-      prerelease:
-        description: 'Prerelease identifier (e.g. beta, rc)'
-        required: true
-        default: 'beta'
-
-jobs:
-  prerelease:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - uses: pnpm/action-setup@v6
-
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          cache: pnpm
-          registry-url: 'https://registry.npmjs.org'
-
-      - run: pnpm install --frozen-lockfile
-
-      - run: pnpm exec releasekit release --prerelease ${{ inputs.prerelease }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+- run: pnpm exec releasekit release --prerelease "$PRERELEASE_IDENTIFIER"
+  env:
+    GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    PRERELEASE_IDENTIFIER: ${{ inputs.identifier }}
 ```
-
-> **Using npm?** Drop the `pnpm/action-setup` step, set `cache: npm` on `setup-node`, and replace `pnpm install --frozen-lockfile` with `npm ci` and `pnpm exec` with `npx`.
 
 ---
 
 ## Monorepo Targeted Release
 
-Release only specific packages:
+Release only specific packages, by name or glob:
 
 ```bash
 pnpm exec releasekit release --target @myorg/core,@myorg/cli
 # or: npx releasekit release --target @myorg/core,@myorg/cli
-```
-
-Or version all packages together:
-
-```bash
-pnpm exec releasekit release --sync
-# or: npx releasekit release --sync
 ```
 
 ---

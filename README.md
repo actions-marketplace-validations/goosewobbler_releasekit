@@ -88,13 +88,13 @@ All four packages share a single version (sync versioning) — see the version b
 |---------|-----------|-------------|
 | [@releasekit/release](./packages/release) | [![downloads](https://img.shields.io/npm/dw/@releasekit/release.svg)](https://www.npmjs.com/package/@releasekit/release) | **Unified CLI** — run version, notes, and publish in a single command |
 | [@releasekit/version](./packages/version) | [![downloads](https://img.shields.io/npm/dw/@releasekit/version.svg)](https://www.npmjs.com/package/@releasekit/version) | Semantic versioning based on Git history and conventional commits |
-| [@releasekit/notes](./packages/notes) | [![downloads](https://img.shields.io/npm/dw/@releasekit/notes.svg)](https://www.npmjs.com/package/@releasekit/notes) | Changelog generation with LLM-powered enhancement and flexible templating |
+| [@releasekit/notes](./packages/notes) | [![downloads](https://img.shields.io/npm/dw/@releasekit/notes.svg)](https://www.npmjs.com/package/@releasekit/notes) | Changelog and release notes generation with LLM-enhanced release notes and flexible templating |
 | [@releasekit/publish](./packages/publish) | [![downloads](https://img.shields.io/npm/dw/@releasekit/publish.svg)](https://www.npmjs.com/package/@releasekit/publish) | Publish packages to npm, crates.io, and pub.dev with git tagging and GitHub releases |
 
 ## Features
 
 - 🔖 **Versioning** — derives semver bumps from Conventional Commits; supports JavaScript/TypeScript (`package.json`), Rust (`Cargo.toml`), Dart/Flutter (`pubspec.yaml`), and monorepos with per-package tags
-- 📝 **Release notes** — generates changelogs from commit history, with optional LLM enhancement (Anthropic, OpenAI, or local models)
+- 📝 **Release notes** — generates changelogs from commit history, with optional LLM-enhanced release notes (Anthropic, OpenAI, or local models)
 - 📦 **Publishing** — pushes to npm (OIDC or token), crates.io, and pub.dev, tags the release, and creates a GitHub Release
 - ⚙️ **CI/CD first** — JSON output for scripting, PR preview comments, and config-driven triggers (commit vs label)
 - 🧩 **Composable** — use each tool independently or pipe them together
@@ -108,11 +108,11 @@ releasekit release --skip-notes
 releasekit release --bump patch
 ```
 
-Each step is also a subcommand — `releasekit version`, `releasekit notes`, `releasekit publish` — and the underlying tools (`releasekit-version`, `releasekit-notes`, `releasekit-publish`) can be piped together. See the [package docs](#documentation) for the full CLI reference.
+Each step is also a subcommand — `releasekit version`, `releasekit notes`, `releasekit publish` — and the underlying tools (`releasekit-version`, `releasekit-notes`, `releasekit-publish`) can be piped together. See the [CLI reference](./docs/cli.md) for every command and flag.
 
 ### GitHub Action
 
-Use ReleaseKit as a composite action with `release` or `preview` modes:
+Use ReleaseKit as a composite action:
 
 ```yaml
 jobs:
@@ -120,19 +120,15 @@ jobs:
     permissions:
       id-token: write
       contents: write
+      pull-requests: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
       - uses: goosewobbler/releasekit@v0
         with:
           mode: release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 ```
 
-See [docs/action.md](./docs/action.md) for the `preview` mode, full input/output reference, and rollout guidance.
+See [docs/action.md](./docs/action.md) for every mode and the full input/output reference.
 
 ## Configuration
 
@@ -157,18 +153,22 @@ See the [package docs](#documentation) for the full option reference.
 **Guides**
 - [Getting Started](./docs/getting-started.md) — install, first dry run, first release, CI setup
 - [Architecture](./docs/architecture.md) — pipeline design, mental model, release strategies
-- [CI setup](./packages/release/docs/ci-setup.md) — GitHub Actions workflows, OIDC, PR preview, prerelease
-- [CI examples](./examples) — runnable, CI-validated workflow + config scenarios (minimal, label-driven, standing-PR, OIDC, monorepo-rust, prerelease)
+- [CI setup](./packages/release/docs/ci-setup.md) — how each CI setup works, including the standing PR
+- [CI examples](./examples) — the workflows, validated in CI
+- [Release taxonomy](./docs/release-taxonomy.md) — groups, prerequisites and selection in a monorepo
 - [Rust / Cargo](./docs/rust.md) — Rust crate versioning and crates.io publishing
 - [Dart / pub.dev](./docs/dart.md) — Dart/Flutter versioning and pub.dev publishing
 - [Migration](./docs/migration.md) — from semantic-release or changesets
+- [Agents](./docs/agents.md) — AGENTS.md snippet, the propose → approve → publish boundary
 
 **Reference**
 - [CLI](./docs/cli.md) — every command and flag for the `releasekit` CLI
+- [Standing-PR body](./docs/standing-pr-body.md) — the editable regions, what an edit does, what is bot-owned
 - [Configuration](./docs/configuration.md) — full config reference (all `releasekit.config.json` options)
-- [GitHub Action](./docs/action.md) — `goosewobbler/releasekit` action inputs, outputs, and rollout
+- [GitHub Action](./docs/action.md) — `goosewobbler/releasekit` action modes, inputs and outputs
 - [@releasekit/release](./packages/release/README.md) — unified pipeline, CI automation, programmatic API
 - [@releasekit/version](./packages/version/README.md) — versioning strategies, JSON output
+- [Versioning](./packages/version/docs/versioning.md) — versioning modes, tags, prereleases and first releases
 - [@releasekit/notes](./packages/notes/README.md) — changelog, release notes, LLM, templates
 - [@releasekit/publish](./packages/publish/README.md) — npm, crates.io, pub.dev, GitHub Releases
 

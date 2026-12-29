@@ -1,8 +1,7 @@
 {
-  "preset": "conventional-commits",
+  "preset": "conventionalcommits",
   "packages": [
     "./"
   ],
-  "versionPrefix": "v",
-  "tagTemplate": "v{version}"
+  "versionPrefix": "v"
 }

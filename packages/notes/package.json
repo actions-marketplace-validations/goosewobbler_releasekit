@@ -1,7 +1,7 @@
 {
   "name": "@releasekit/notes",
-  "version": "0.41.2",
-  "description": "Release notes and changelog generation with LLM-powered enhancement and flexible templating",
+  "version": "0.50.0",
+  "description": "Changelog and release notes generation with flexible templating and optional LLM-enhanced release notes",
   "type": "module",
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -27,7 +27,8 @@
     "dev": "tsup --watch",
     "clean": "rm -rf dist coverage .turbo",
     "test": "vitest run",
-    "test:unit": "vitest run --coverage",
+    "test:unit": "vitest run --dir test/unit",
+    "test:integration": "vitest run --dir test/integration",
     "test:coverage": "vitest run --coverage",
     "lint": "biome check .",
     "typecheck": "tsc --noEmit"
@@ -57,16 +58,17 @@
     "access": "public"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.115.0",
+    "@anthropic-ai/sdk": "^1.25.0",
     "@octokit/rest": "catalog:",
     "chalk": "catalog:",
     "commander": "catalog:",
-    "ejs": "^4.0.1",
-    "handlebars": "^4.7.9",
+    "ejs": "^7.0.2",
+    "handlebars": "^4.7.10",
     "jsonc-parser": "catalog:",
-    "liquidjs": "^10.27.2",
+    "liquidjs": "^10.31.1",
     "minimatch": "catalog:",
-    "openai": "^6.49.0",
+    "openai": "^7.82.1",
+    "semver": "catalog:",
     "smol-toml": "catalog:",
     "yaml": "catalog:",
     "zod": "catalog:"
@@ -76,7 +78,6 @@
     "@releasekit/config": "workspace:*",
     "@releasekit/core": "workspace:*",
     "@releasekit/forge": "workspace:*",
-    "@releasekit/git": "workspace:*",
     "@types/ejs": "^3.1.5",
     "@types/node": "catalog:",
     "@vitest/coverage-v8": "catalog:",
@@ -85,6 +86,6 @@
     "vitest": "catalog:"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.12"
   }
 }

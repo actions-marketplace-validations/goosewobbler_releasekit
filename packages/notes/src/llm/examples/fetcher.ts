@@ -14,12 +14,10 @@ export interface FetchExamplesOptions {
   count: number;
   githubToken?: string;
   isMonorepo?: boolean;
-  /** Inject a forge (tests); defaults to a GitHub-backed forge built from the token. */
+  /** Injected by tests. */
   forge?: Forge;
 }
 
-// Parsed release body text is cached in /tmp keyed by the latest release tag.
-// Cache is invalidated automatically when a new release is published (tag changes).
 function cacheDir(): string {
   return path.join(os.tmpdir(), 'releasekit', 'examples');
 }
@@ -40,9 +38,10 @@ function readCache(key: string, latestTag: string, count: number): Example[] | n
   try {
     const raw = fs.readFileSync(key, 'utf-8');
     const entry: CacheEntry = JSON.parse(raw);
-    // Invalidate if the tag changed or the cached count is smaller than requested
-    // (the user may have increased `examples` config since the last run).
-    if (entry.latestTag !== latestTag || entry.count < count) return null;
+    // A new release changes the latest tag; `examples` may have been increased since the last run.
+    if (entry.latestTag !== latestTag || entry.count < count) {
+      return null;
+    }
     return entry.examples;
   } catch {
     return null;
@@ -70,7 +69,9 @@ function matchesBareVersion(tagName: string): boolean {
 export async function fetchExamples(options: FetchExamplesOptions): Promise<Example[]> {
   const { owner, repo, packageName, count, githubToken, isMonorepo } = options;
 
-  if (count === 0) return [];
+  if (count === 0) {
+    return [];
+  }
 
   const token = githubToken ?? process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN;
   if (!token) {
@@ -85,16 +86,19 @@ export async function fetchExamples(options: FetchExamplesOptions): Promise<Exam
 
     const nonDraft = allReleases.filter((r) => !r.draft && !r.prerelease);
     const packageScoped = nonDraft.filter((r) => matchesPackageScoped(r.tagName, packageName));
-    const matching = (
-      packageScoped.length > 0 ? packageScoped : isMonorepo ? [] : nonDraft.filter((r) => matchesBareVersion(r.tagName))
-    ).slice(0, count);
+    let candidates = packageScoped;
+    if (candidates.length === 0 && !isMonorepo) {
+      candidates = nonDraft.filter((r) => matchesBareVersion(r.tagName));
+    }
+    const matching = candidates.slice(0, count);
 
-    if (matching.length === 0) {
+    const latest = matching[0];
+    if (!latest) {
       debug(`No matching releases found for ${packageName}`);
       return [];
     }
 
-    const latestTag = matching[0]!.tagName;
+    const latestTag = latest.tagName;
     const key = cacheKey(owner, repo, packageName);
     const cached = readCache(key, latestTag, count);
     if (cached) {
@@ -104,13 +108,19 @@ export async function fetchExamples(options: FetchExamplesOptions): Promise<Exam
 
     const examples: Example[] = [];
     for (const release of matching) {
-      if (!release.body) continue;
+      if (!release.body) {
+        continue;
+      }
       const version = release.tagName.replace(/^.*@/, '').replace(/^v/, '');
       const example = parseReleaseBodyToExample(release.body, version);
-      if (example) examples.push(example);
+      if (example) {
+        examples.push(example);
+      }
     }
 
-    if (examples.length > 0) writeCache(key, latestTag, count, examples);
+    if (examples.length > 0) {
+      writeCache(key, latestTag, count, examples);
+    }
     debug(`Fetched ${examples.length} examples for ${packageName}`);
     return examples;
   } catch (error) {

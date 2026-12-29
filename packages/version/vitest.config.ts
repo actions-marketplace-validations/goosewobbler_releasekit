@@ -6,15 +6,9 @@ export default mergeConfig(
   defineConfig({
     test: {
       coverage: {
-        exclude: [
-          '**/*.spec.ts',
-          '**/*.test.ts',
-          '**/types.ts',
-          'src/index.ts', // Exclude CLI entry point
-        ],
+        thresholds: { lines: 87, functions: 89, branches: 80, statements: 87 },
       },
       setupFiles: [],
-      globalSetup: './test/setup.ts',
     },
   }),
 );

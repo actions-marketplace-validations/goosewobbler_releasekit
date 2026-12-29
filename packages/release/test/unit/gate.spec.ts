@@ -1,8 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createFakeForge, type FakeForge, type PullRequestDetails } from '@releasekit/forge';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { type GateOptions, runGate as gate } from '../../src/gate/gate.js';
+import type { TriggerResolution } from '../../src/release-trigger.js';
 
 const mockLoadReleaseKitConfig = vi.fn();
-const mockForgeFor = vi.fn();
-const mockFindMergedPRsSinceLastRelease = vi.fn();
+const mockMergedPRs = vi.fn();
 const mockFetchPRLabels = vi.fn();
 const mockPostOrUpdateComment = vi.fn();
 
@@ -20,46 +22,29 @@ vi.mock('@releasekit/core', async (importOriginal) => {
   };
 });
 
-vi.mock('node:child_process', () => ({
-  execSync: vi.fn().mockReturnValue('feat: some feature\n'),
-}));
-
-vi.mock('../../src/github.js', () => ({
-  forgeFor: (...args: unknown[]) => mockForgeFor(...args),
-  findMergedPRsSinceLastRelease: (...args: unknown[]) => mockFindMergedPRsSinceLastRelease(...args),
+vi.mock('../../src/github.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/github.js')>()),
   fetchPRLabels: (...args: unknown[]) => mockFetchPRLabels(...args),
   postOrUpdateComment: (...args: unknown[]) => mockPostOrUpdateComment(...args),
 }));
 
-vi.mock('../../src/release.js', () => ({
-  resolveScopeToTarget: (scopeName: string, scopeLabels: Record<string, string>) => {
-    const prefixed = `scope:${scopeName}`;
-    if (scopeLabels[prefixed]) return scopeLabels[prefixed];
-    if (scopeLabels[scopeName]) return scopeLabels[scopeName];
-    throw new Error(`Scope "${scopeName}" not found`);
-  },
-  runRelease: vi.fn(),
-}));
-
-vi.mock('../../src/git.js', () => ({
-  getHeadCommitMessage: vi.fn().mockReturnValue('feat: some feature\n'),
-  getGitHubContext: () => {
-    const repo = process.env.GITHUB_REPOSITORY;
-    const sha = process.env.GITHUB_SHA;
-    const token = process.env.GITHUB_TOKEN;
-    if (!repo) return null;
-    const [owner, repoName] = repo.split('/');
-    return { owner, repo: repoName ?? '', sha: sha ?? null, token: token ?? null };
-  },
-  matchesSkipPattern: (msg: string, patterns: string[]) => patterns.find((p) => msg.includes(p)),
+let headMessage: string;
+vi.mock('../../src/git.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/git.js')>()),
+  headSkipPattern: async (_dir: string, patterns: string[] = []) => patterns.find((p) => headMessage.includes(p)),
+  tagAfter: vi.fn().mockResolvedValue(null),
 }));
 
 describe('Gate', () => {
-  const originalEnv = { ...process.env };
+  let forge: FakeForge;
 
   beforeEach(() => {
     vi.clearAllMocks();
 
+    forge = createFakeForge();
+    headMessage = 'feat: some feature\n';
+    // The triggering commit is a PR's merge, not a direct push.
+    mockMergedPRs.mockResolvedValue([1]);
     mockLoadReleaseKitConfig.mockReturnValue({
       ci: {
         releaseTrigger: 'label',
@@ -74,26 +59,25 @@ describe('Gate', () => {
         },
       },
     });
-
-    process.env.GITHUB_REPOSITORY = 'owner/repo';
-    process.env.GITHUB_SHA = 'abc123';
-    process.env.GITHUB_TOKEN = 'test-token';
   });
 
-  afterEach(() => {
-    process.env = originalEnv;
-  });
-
-  async function runGate(opts: Record<string, unknown> = {}) {
-    const { runGate: gateFn } = await import('../../src/gate/gate.js');
-    return gateFn({
-      projectDir: '/test',
-      ...opts,
-    });
+  function runGate(opts: Partial<GateOptions> = {}, resolution?: TriggerResolution) {
+    return gate(
+      { projectDir: '/test', ...opts },
+      resolution ?? {
+        trigger: {
+          forge,
+          pushedSha: 'abc123',
+          releaseSha: 'abc123',
+          manual: false,
+          mergedPRs: () => mockMergedPRs(),
+        },
+      },
+    );
   }
 
   it('should return shouldRelease: true when bump:minor label present (label trigger mode)', async () => {
-    mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+    mockMergedPRs.mockResolvedValue([123]);
     mockFetchPRLabels.mockResolvedValue(['bump:minor']);
 
     const result = await runGate();
@@ -117,7 +101,7 @@ describe('Gate', () => {
         },
       },
     });
-    mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+    mockMergedPRs.mockResolvedValue([123]);
     mockFetchPRLabels.mockResolvedValue(['feat: something']);
 
     const result = await runGate();
@@ -126,7 +110,7 @@ describe('Gate', () => {
   });
 
   it('should return shouldRelease: false when no bump/release labels present (label trigger mode)', async () => {
-    mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+    mockMergedPRs.mockResolvedValue([123]);
     mockFetchPRLabels.mockResolvedValue(['enhancement']);
 
     const result = await runGate();
@@ -148,7 +132,7 @@ describe('Gate', () => {
         },
       },
     });
-    mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+    mockMergedPRs.mockResolvedValue([123]);
     mockFetchPRLabels.mockResolvedValue(['release:skip']);
 
     const result = await runGate();
@@ -158,7 +142,7 @@ describe('Gate', () => {
   });
 
   it('should return shouldRelease: false and not notify when only release:skip label (label trigger mode)', async () => {
-    mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+    mockMergedPRs.mockResolvedValue([123]);
     mockFetchPRLabels.mockResolvedValue(['release:skip']);
 
     const result = await runGate();
@@ -168,7 +152,7 @@ describe('Gate', () => {
   });
 
   it('should return blocked: true when bump:major + bump:minor conflict', async () => {
-    mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+    mockMergedPRs.mockResolvedValue([123]);
     mockFetchPRLabels.mockResolvedValue(['bump:major', 'bump:minor']);
 
     const result = await runGate();
@@ -178,7 +162,7 @@ describe('Gate', () => {
   });
 
   it('should return blocked: true when channel:prerelease + release:graduate conflict', async () => {
-    mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+    mockMergedPRs.mockResolvedValue([123]);
     mockFetchPRLabels.mockResolvedValue(['channel:prerelease', 'release:graduate']);
 
     const result = await runGate();
@@ -188,7 +172,7 @@ describe('Gate', () => {
   });
 
   it('should resolve bump from bump:major label', async () => {
-    mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+    mockMergedPRs.mockResolvedValue([123]);
     mockFetchPRLabels.mockResolvedValue(['bump:major']);
 
     const result = await runGate();
@@ -197,7 +181,7 @@ describe('Gate', () => {
   });
 
   it('should resolve bump from bump:patch label', async () => {
-    mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+    mockMergedPRs.mockResolvedValue([123]);
     mockFetchPRLabels.mockResolvedValue(['bump:patch']);
 
     const result = await runGate();
@@ -206,7 +190,7 @@ describe('Gate', () => {
   });
 
   it('should return bump undefined when only release:graduate label', async () => {
-    mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+    mockMergedPRs.mockResolvedValue([123]);
     mockFetchPRLabels.mockResolvedValue(['release:graduate']);
 
     const result = await runGate();
@@ -217,7 +201,7 @@ describe('Gate', () => {
   });
 
   it('should return stable: false when only bump:patch label', async () => {
-    mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+    mockMergedPRs.mockResolvedValue([123]);
     mockFetchPRLabels.mockResolvedValue(['bump:patch']);
 
     const result = await runGate();
@@ -228,19 +212,19 @@ describe('Gate', () => {
   });
 
   it('should return stable: true when bump:patch and release:graduate labels present (stable takes precedence over bump)', async () => {
-    mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+    mockMergedPRs.mockResolvedValue([123]);
     mockFetchPRLabels.mockResolvedValue(['bump:patch', 'release:graduate']);
 
     const result = await runGate();
 
     expect(result.shouldRelease).toBe(true);
-    // release:graduate causes detectBumpFromLabels to return undefined (auto-detect from commits)
+    // release:graduate auto-detects the bump from commits.
     expect(result.bump).toBeUndefined();
     expect(result.stable).toBe(true);
   });
 
   it('should return stable: false when release:graduate and channel:prerelease conflict', async () => {
-    mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+    mockMergedPRs.mockResolvedValue([123]);
     mockFetchPRLabels.mockResolvedValue(['release:graduate', 'channel:prerelease']);
 
     const result = await runGate();
@@ -264,7 +248,7 @@ describe('Gate', () => {
         },
       },
     });
-    mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+    mockMergedPRs.mockResolvedValue([123]);
     mockFetchPRLabels.mockResolvedValue(['bump:minor']);
 
     const result = await runGate({ scope: 'electron' });
@@ -287,7 +271,7 @@ describe('Gate', () => {
         },
       },
     });
-    mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+    mockMergedPRs.mockResolvedValue([123]);
     mockFetchPRLabels.mockResolvedValue(['bump:minor', 'scope:electron']);
 
     const result = await runGate();
@@ -297,8 +281,7 @@ describe('Gate', () => {
   });
 
   it('should return shouldRelease: false when HEAD commit matches skipPatterns', async () => {
-    const { getHeadCommitMessage } = await import('../../src/git.js');
-    vi.mocked(getHeadCommitMessage).mockReturnValue('chore: release v1.0.0 [skip ci]\n');
+    headMessage = 'chore: release v1.0.0 [skip ci]\n';
     mockLoadReleaseKitConfig.mockReturnValue({
       ci: {
         releaseTrigger: 'label',
@@ -314,7 +297,7 @@ describe('Gate', () => {
         },
       },
     });
-    mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+    mockMergedPRs.mockResolvedValue([123]);
     mockFetchPRLabels.mockResolvedValue(['bump:minor']);
 
     const result = await runGate();
@@ -345,7 +328,7 @@ describe('Gate', () => {
 
     it('should stay neutral for a merged PR without the immediate label', async () => {
       mockLoadReleaseKitConfig.mockReturnValue(standingPrConfig());
-      mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+      mockMergedPRs.mockResolvedValue([123]);
       mockFetchPRLabels.mockResolvedValue(['bump:minor']);
 
       const result = await runGate();
@@ -359,7 +342,7 @@ describe('Gate', () => {
 
     it('should not treat conflicting bump labels as blocking without the immediate label', async () => {
       mockLoadReleaseKitConfig.mockReturnValue(standingPrConfig());
-      mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+      mockMergedPRs.mockResolvedValue([123]);
       mockFetchPRLabels.mockResolvedValue(['bump:major', 'bump:minor']);
 
       const result = await runGate();
@@ -371,7 +354,7 @@ describe('Gate', () => {
 
     it('should release with resolved bump and scope when the immediate label is present', async () => {
       mockLoadReleaseKitConfig.mockReturnValue(standingPrConfig({ scopeLabels: { 'scope:tauri': '@wdio/tauri-*' } }));
-      mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+      mockMergedPRs.mockResolvedValue([123]);
       mockFetchPRLabels.mockResolvedValue(['release:immediate', 'bump:minor', 'scope:tauri']);
 
       const result = await runGate();
@@ -382,20 +365,21 @@ describe('Gate', () => {
       expect(result.target).toBe('@wdio/tauri-*');
     });
 
-    it('should not release but notify when immediate is present without a bump label', async () => {
+    it('should release on the immediate label alone in label trigger mode, leaving the bump to commits', async () => {
       mockLoadReleaseKitConfig.mockReturnValue(standingPrConfig());
-      mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+      mockMergedPRs.mockResolvedValue([123]);
       mockFetchPRLabels.mockResolvedValue(['release:immediate']);
 
       const result = await runGate();
 
-      expect(result.shouldRelease).toBe(false);
-      expect(mockPostOrUpdateComment).toHaveBeenCalled();
+      expect(result.shouldRelease).toBe(true);
+      expect(result.bump).toBeUndefined();
+      expect(mockPostOrUpdateComment).not.toHaveBeenCalled();
     });
 
     it('should block on conflicting bump labels when the immediate label is present', async () => {
       mockLoadReleaseKitConfig.mockReturnValue(standingPrConfig());
-      mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+      mockMergedPRs.mockResolvedValue([123]);
       mockFetchPRLabels.mockResolvedValue(['release:immediate', 'bump:major', 'bump:minor']);
 
       const result = await runGate();
@@ -406,13 +390,12 @@ describe('Gate', () => {
 
     it('should stay neutral for a feeder PR in commit trigger mode', async () => {
       mockLoadReleaseKitConfig.mockReturnValue(standingPrConfig({ releaseTrigger: 'commit' }));
-      mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+      mockMergedPRs.mockResolvedValue([123]);
       mockFetchPRLabels.mockResolvedValue(['enhancement']);
 
       const result = await runGate();
 
-      // Without the standing-pr guard, commit mode releases every merge — a feeder PR
-      // slipping through here would direct-release on every push.
+      // Commit mode releases every merge, so a feeder PR slipping through here would direct-release on every push.
       expect(result.shouldRelease).toBe(false);
       expect(result.reason).toContain('standing release PR');
       expect(mockPostOrUpdateComment).not.toHaveBeenCalled();
@@ -420,36 +403,79 @@ describe('Gate', () => {
 
     it('should release on the immediate label alone in commit trigger mode (no bump label required)', async () => {
       mockLoadReleaseKitConfig.mockReturnValue(standingPrConfig({ releaseTrigger: 'commit' }));
-      mockFindMergedPRsSinceLastRelease.mockResolvedValue([123]);
+      mockMergedPRs.mockResolvedValue([123]);
       mockFetchPRLabels.mockResolvedValue(['release:immediate']);
 
       const result = await runGate();
 
       expect(result.shouldRelease).toBe(true);
     });
+
+    describe('the merged standing PR carrying the immediate label', () => {
+      function seedPRs(prs: Record<number, PullRequestDetails>) {
+        forge = createFakeForge({ pullRequests: prs });
+        mockFetchPRLabels.mockImplementation(async (_forge: unknown, prNumber: number) => prs[prNumber]?.labels ?? []);
+      }
+
+      it('should not release it or post a notify comment', async () => {
+        mockLoadReleaseKitConfig.mockReturnValue(standingPrConfig());
+        mockMergedPRs.mockResolvedValue([42]);
+        seedPRs({ 42: { body: '', labels: ['release:immediate', 'bump:minor'], headRef: 'release/next' } });
+
+        const result = await runGate();
+
+        expect(result.shouldRelease).toBe(false);
+        expect(result.blocked).toBeUndefined();
+        expect(result.reason).toBe(
+          "PR #42 is the standing release PR, which publishes from its manifest; release:immediate doesn't apply to it",
+        );
+        expect(mockPostOrUpdateComment).not.toHaveBeenCalled();
+      });
+
+      it('should recognise the standing PR by ci.standingPr.branch', async () => {
+        mockLoadReleaseKitConfig.mockReturnValue(standingPrConfig({ standingPr: { branch: 'releases/queue' } }));
+        mockMergedPRs.mockResolvedValue([42]);
+        seedPRs({ 42: { body: '', labels: ['release:immediate', 'bump:minor'], headRef: 'releases/queue' } });
+
+        const result = await runGate();
+
+        expect(result.shouldRelease).toBe(false);
+        expect(result.reason).toContain('is the standing release PR');
+      });
+
+      it('should still release a feeder PR carrying the immediate label on the same commit', async () => {
+        mockLoadReleaseKitConfig.mockReturnValue(standingPrConfig());
+        mockMergedPRs.mockResolvedValue([43, 42]);
+        seedPRs({
+          42: { body: '', labels: ['release:immediate', 'bump:minor'], headRef: 'release/next' },
+          43: { body: '', labels: ['release:immediate', 'bump:patch'], headRef: 'fix/urgent' },
+        });
+
+        const result = await runGate();
+
+        expect(result.shouldRelease).toBe(true);
+        expect(result.bump).toBe('patch');
+        expect(result.evaluations.find((e) => e.prNumber === 42)?.shouldRelease).toBe(false);
+      });
+    });
   });
 
   it('should return shouldRelease: false with reason when no GitHub context', async () => {
-    delete process.env.GITHUB_REPOSITORY;
-    delete process.env.GITHUB_SHA;
-
-    const result = await runGate();
+    const result = await runGate({}, { missing: 'context' });
 
     expect(result.shouldRelease).toBe(false);
     expect(result.reason).toContain('No GitHub context');
   });
 
   it('should return shouldRelease: false with reason when no GITHUB_TOKEN', async () => {
-    delete process.env.GITHUB_TOKEN;
-
-    const result = await runGate();
+    const result = await runGate({}, { missing: 'token' });
 
     expect(result.shouldRelease).toBe(false);
     expect(result.reason).toContain('No GITHUB_TOKEN');
   });
 
   it('should populate prNumbers from merged PRs', async () => {
-    mockFindMergedPRsSinceLastRelease.mockResolvedValue([123, 456]);
+    mockMergedPRs.mockResolvedValue([123, 456]);
     mockFetchPRLabels.mockResolvedValue(['bump:minor']);
 
     const result = await runGate();
@@ -475,9 +501,8 @@ describe('Gate', () => {
         },
       },
     });
-    // Newer PR (123) has the bump label; older PR (456) has only an unrelated label.
-    // git-log order is newest-first, so 123 should win and 456 must NOT contaminate.
-    mockFindMergedPRsSinceLastRelease.mockResolvedValue([123, 456]);
+    // git-log order is newest-first, so 123 is the newer PR.
+    mockMergedPRs.mockResolvedValue([123, 456]);
     mockFetchPRLabels.mockResolvedValueOnce(['bump:minor', 'scope:electron']).mockResolvedValueOnce(['enhancement']);
 
     const result = await runGate();
@@ -485,15 +510,12 @@ describe('Gate', () => {
     expect(result.shouldRelease).toBe(true);
     expect(result.labels).toContain('bump:minor');
     expect(result.labels).toContain('scope:electron');
-    // Critical: labels from the non-winning PR must not appear in the winning verdict.
     expect(result.labels).not.toContain('enhancement');
   });
 
   describe('per-PR evaluation — wdio-desktop-mobile #225 + #224 regression', () => {
-    // PR #225 merged with `channel:prerelease` + `scope:tauri` (no bump:*) — gate must block.
-    // PR #224 merged later with `bump:minor` + `scope:utils` — gate must release #224 alone.
-    // Before this fix: gate unioned the labels and produced `preminor` for `@wdio/native-utils`.
-    // After: per-PR evaluation, #225's labels are ignored, #224 wins cleanly with `minor`.
+    // #225 (`channel:prerelease` & `scope:tauri`, no bump:*) must block; #224, merged later with `bump:minor` &
+    // `scope:utils`, must release alone rather than unioning into `preminor`.
     const fullConfig = {
       ci: {
         releaseTrigger: 'label',
@@ -513,10 +535,10 @@ describe('Gate', () => {
       },
     };
 
-    it('should not produce preminor when an older prerelease-only PR is in the window', async () => {
+    it('should not produce preminor from a prerelease-only PR on the same commit', async () => {
       mockLoadReleaseKitConfig.mockReturnValue(fullConfig);
-      // git-log order is newest-first: #224 (winner) before #225 (insufficient).
-      mockFindMergedPRsSinceLastRelease.mockResolvedValue([224, 225]);
+      // #224 (winner) before #225 (insufficient).
+      mockMergedPRs.mockResolvedValue([224, 225]);
       mockFetchPRLabels
         .mockResolvedValueOnce(['bump:minor', 'scope:utils']) // #224
         .mockResolvedValueOnce(['channel:prerelease', 'scope:tauri']); // #225
@@ -528,14 +550,13 @@ describe('Gate', () => {
       expect(result.bump).not.toBe('preminor');
       expect(result.target).toBe('@wdio/native-utils');
       expect(result.scope).toBe('utils');
-      // #225's prerelease label must not contaminate the verdict.
       expect(result.labels).not.toContain('channel:prerelease');
       expect(result.labels).not.toContain('scope:tauri');
     });
 
     it('should expose per-PR evaluations for both PRs', async () => {
       mockLoadReleaseKitConfig.mockReturnValue(fullConfig);
-      mockFindMergedPRsSinceLastRelease.mockResolvedValue([224, 225]);
+      mockMergedPRs.mockResolvedValue([224, 225]);
       mockFetchPRLabels
         .mockResolvedValueOnce(['bump:minor', 'scope:utils'])
         .mockResolvedValueOnce(['channel:prerelease', 'scope:tauri']);
@@ -553,15 +574,13 @@ describe('Gate', () => {
 
     it('should post a notify comment on the prerelease-only PR but not the winner', async () => {
       mockLoadReleaseKitConfig.mockReturnValue(fullConfig);
-      mockFindMergedPRsSinceLastRelease.mockResolvedValue([224, 225]);
+      mockMergedPRs.mockResolvedValue([224, 225]);
       mockFetchPRLabels
         .mockResolvedValueOnce(['bump:minor', 'scope:utils'])
         .mockResolvedValueOnce(['channel:prerelease', 'scope:tauri']);
 
       await runGate(); // notify defaults to true
 
-      // Notify is only posted on PR #225 (insufficient labels with intent),
-      // never on the winning PR #224.
       expect(mockPostOrUpdateComment).toHaveBeenCalledTimes(1);
       const [, prNumber, body, marker] = mockPostOrUpdateComment.mock.calls[0];
       expect(prNumber).toBe(225);
@@ -572,7 +591,7 @@ describe('Gate', () => {
 
     it('should not post notify when notify=false', async () => {
       mockLoadReleaseKitConfig.mockReturnValue(fullConfig);
-      mockFindMergedPRsSinceLastRelease.mockResolvedValue([224, 225]);
+      mockMergedPRs.mockResolvedValue([224, 225]);
       mockFetchPRLabels
         .mockResolvedValueOnce(['bump:minor', 'scope:utils'])
         .mockResolvedValueOnce(['channel:prerelease', 'scope:tauri']);
@@ -585,19 +604,18 @@ describe('Gate', () => {
 
   describe('notify — silence on PRs without release intent', () => {
     it('should not post notify when a PR has only unrelated labels', async () => {
-      mockFindMergedPRsSinceLastRelease.mockResolvedValue([1, 2]);
+      mockMergedPRs.mockResolvedValue([1, 2]);
       mockFetchPRLabels
         .mockResolvedValueOnce(['bump:minor']) // #1: winner
         .mockResolvedValueOnce(['enhancement', 'documentation']); // #2: no release intent
 
       await runGate();
 
-      // PR #1 wins (no notify). PR #2 has no release-intent labels (no notify).
       expect(mockPostOrUpdateComment).not.toHaveBeenCalled();
     });
 
     it('should post notify on a single PR with conflicting bump labels', async () => {
-      mockFindMergedPRsSinceLastRelease.mockResolvedValue([42]);
+      mockMergedPRs.mockResolvedValue([42]);
       mockFetchPRLabels.mockResolvedValueOnce(['bump:major', 'bump:minor']);
 
       const result = await runGate();
@@ -626,7 +644,7 @@ describe('Gate', () => {
           },
         },
       });
-      mockFindMergedPRsSinceLastRelease.mockResolvedValue([1]);
+      mockMergedPRs.mockResolvedValue([1]);
       mockFetchPRLabels.mockResolvedValueOnce(['release:skip']);
 
       await runGate();

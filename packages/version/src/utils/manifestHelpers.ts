@@ -1,32 +1,28 @@
-/**
- * Helper utilities for working with package manifests (package.json and Cargo.toml)
- */
-
 import fs from 'node:fs';
 import path from 'node:path';
+import { isCargoToml, isPubspecYaml, parsePubspec } from '@releasekit/config';
 import { getCargoInfo } from '../cargo/cargoHandler.js';
+import { getPubInfo } from '../pub/pubHandler.js';
+import type { Config } from '../types.js';
 import { log } from './logging.js';
 
-/**
- * Result of attempting to get a version from a manifest file
- */
 export interface ManifestVersionResult {
   version: string | null;
   manifestFound: boolean;
   manifestPath: string;
-  manifestType: 'package.json' | 'Cargo.toml' | null;
+  manifestType: 'package.json' | 'Cargo.toml' | 'pubspec.yaml' | null;
 }
 
-/**
- * Tries to get a version from either package.json or Cargo.toml in the specified directory
- * First checks package.json, then falls back to Cargo.toml if needed
- */
-export function getVersionFromManifests(packageDir: string): ManifestVersionResult {
+/** Skips the manifests of ecosystems that `ecosystems` turns off. */
+export function getVersionFromManifests(
+  packageDir: string,
+  ecosystems: Pick<Config, 'npm' | 'cargo' | 'pub'> = {},
+): ManifestVersionResult {
   const packageJsonPath = path.join(packageDir, 'package.json');
   const cargoTomlPath = path.join(packageDir, 'Cargo.toml');
+  const pubspecPath = path.join(packageDir, 'pubspec.yaml');
 
-  // Try package.json first
-  if (fs.existsSync(packageJsonPath)) {
+  if (ecosystems.npm?.enabled !== false && fs.existsSync(packageJsonPath)) {
     try {
       const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf-8'));
       if (packageJson.version) {
@@ -45,8 +41,7 @@ export function getVersionFromManifests(packageDir: string): ManifestVersionResu
     }
   }
 
-  // Then try Cargo.toml as fallback
-  if (fs.existsSync(cargoTomlPath)) {
+  if (ecosystems.cargo?.enabled !== false && fs.existsSync(cargoTomlPath)) {
     try {
       const cargoInfo = getCargoInfo(cargoTomlPath);
       if (cargoInfo.version) {
@@ -65,7 +60,26 @@ export function getVersionFromManifests(packageDir: string): ManifestVersionResu
     }
   }
 
-  // If no valid manifest found
+  if (ecosystems.pub?.enabled !== false && fs.existsSync(pubspecPath)) {
+    try {
+      const pubspec = parsePubspec(pubspecPath);
+      // YAML reads an unquoted `version: 1.0` as a number.
+      if (typeof pubspec.version === 'string') {
+        log(`Found version ${pubspec.version} in pubspec.yaml`, 'debug');
+        return {
+          version: pubspec.version,
+          manifestFound: true,
+          manifestPath: pubspecPath,
+          manifestType: 'pubspec.yaml',
+        };
+      }
+      log('No version field found in pubspec.yaml', 'debug');
+    } catch (pubspecError) {
+      const errMsg = pubspecError instanceof Error ? pubspecError.message : String(pubspecError);
+      log(`Error reading pubspec.yaml: ${errMsg}`, 'warning');
+    }
+  }
+
   return {
     version: null,
     manifestFound: false,
@@ -74,14 +88,16 @@ export function getVersionFromManifests(packageDir: string): ManifestVersionResu
   };
 }
 
-/**
- * Throws an error if no version can be found in either package.json or Cargo.toml
- */
-export function throwIfNoManifestsFound(packageDir: string): never {
-  const packageJsonPath = path.join(packageDir, 'package.json');
-  const cargoTomlPath = path.join(packageDir, 'Cargo.toml');
-
-  throw new Error(
-    `Neither package.json nor Cargo.toml found at ${packageDir}. Checked paths: ${packageJsonPath}, ${cargoTomlPath}. Cannot determine version.`,
-  );
+/** With `content`, parses that instead of reading `manifestPath`, e.g. the manifest as committed at another ref. */
+export function readManifestVersion(manifestPath: string, content?: string): string | undefined {
+  if (isCargoToml(manifestPath)) {
+    return getCargoInfo(manifestPath, content).version;
+  }
+  if (isPubspecYaml(manifestPath)) {
+    return getPubInfo(manifestPath, content).version;
+  }
+  if (path.basename(manifestPath) === 'package.json') {
+    return JSON.parse(content ?? fs.readFileSync(manifestPath, 'utf-8')).version;
+  }
+  throw new Error(`${manifestPath} is not a package.json, Cargo.toml or pubspec.yaml`);
 }

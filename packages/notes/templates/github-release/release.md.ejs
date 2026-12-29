@@ -1,20 +1,49 @@
 ## What's Changed
+<% if (versions.length > 0) { -%>
+<% const version = versions[0]; -%>
+<% if (version.enhanced?.releaseNotes) { -%>
 
-<% if (versions.length > 0) { %>
-<% const version = versions[0]; %>
+<%- version.enhanced.releaseNotes %>
+<% } else { -%>
+<% version.sections.forEach(function(section) { -%>
 
-<% if (version.enhanced?.releaseNotes) { %>
-<%= version.enhanced.releaseNotes %>
-<% } else { %>
-<% if (version.entries.length > 0) { %>
-<% version.entries.forEach(function(entry) { %>
-- <% if (entry.scope) { %>**<%= entry.scope %>**: <% } %><%= entry.description %><% if (entry.issueIds) { %> (<%= entry.issueIds.join(', ') %>)<% } %>
+### <%- section.label %>
 
-<% }); %>
-<% } %>
-<% } %>
+<% section.entries.forEach(function(entry) { -%>
+<%- entry.line %>
+<% }); -%>
+<% }); -%>
+<% } -%>
+<% if (version.shared.length > 0) { -%>
 
-<% if (version.compareUrl) { %>
-**Full Changelog**: <%= version.compareUrl %>
-<% } %>
-<% } %>
+### Project-wide changes
+<% version.shared.forEach(function(section) { -%>
+
+#### <%- section.label %>
+
+<% section.entries.forEach(function(entry) { -%>
+<%- entry.line %>
+<% }); -%>
+<% }); -%>
+<% } -%>
+<% version.bundled.forEach(function(pkg) { -%>
+
+### <%- pkg.packageName %> <% if (pkg.firstVersion) { %><%- pkg.firstVersion %> → <% } %><%- pkg.version %>
+<% if (pkg.releases) { -%>
+
+Release notes: <%- pkg.releases.map(function(r) { return '[' + r.version + '](' + r.url + ')'; }).join(', ') %>
+<% } -%>
+<% pkg.sections.forEach(function(section) { -%>
+
+#### <%- section.label %>
+
+<% section.entries.forEach(function(entry) { -%>
+<%- entry.line %>
+<% }); -%>
+<% }); -%>
+<% }); -%>
+<% if (version.compareUrl) { -%>
+
+**Full Changelog**: <%- version.compareUrl %>
+<% } -%>
+<% } -%>

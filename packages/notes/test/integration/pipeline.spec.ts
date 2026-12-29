@@ -1,14 +1,9 @@
-import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createDocumentContext, createTemplateContext } from '../../src/core/pipeline.js';
-import { parseConventionalChangelog, parseConventionalChangelogFile } from '../../src/input/conventional-changelog.js';
 import { parseVersionOutput } from '../../src/input/version-output.js';
-import { aggregateToRoot, splitByPackage } from '../../src/monorepo/index.js';
+import { aggregateToRoot } from '../../src/monorepo/aggregator.js';
+import { splitByPackage } from '../../src/monorepo/splitter.js';
 import { formatVersion, renderMarkdown } from '../../src/output/markdown.js';
-
-// ---------------------------------------------------------------------------
-// Fixtures
-// ---------------------------------------------------------------------------
 
 const versionOutputFixture = {
   dryRun: false,
@@ -29,29 +24,6 @@ const versionOutputFixture = {
   ],
   tags: ['v2.0.0'],
 };
-
-const sampleChangelog = `
-## [2.0.0] - 2026-01-15
-
-### Added
-
-- New plugin system
-- **api**: Batch operations (#42)
-
-### Fixed
-
-- Memory leak (#38)
-
-## [1.0.0] - 2025-09-15
-
-### Added
-
-- Initial release
-`.trim();
-
-// ---------------------------------------------------------------------------
-// Full pipeline: version output → markdown
-// ---------------------------------------------------------------------------
 
 describe('Pipeline: version output → markdown', () => {
   it('should produce a valid changelog with version header', () => {
@@ -75,30 +47,59 @@ describe('Pipeline: version output → markdown', () => {
     const contexts = input.packages.map(createTemplateContext);
     const markdown = renderMarkdown(contexts);
 
-    expect(markdown).toContain('[Full Changelog](https://github.com/acme/my-lib/compare/1.0.0...2.0.0)');
+    expect(markdown).toContain('[Full Changelog](https://github.com/acme/my-lib/compare/v1.0.0...v2.0.0)');
+  });
+
+  it('should link to the tag the changelog records', () => {
+    const input = parseVersionOutput(
+      JSON.stringify({
+        ...versionOutputFixture,
+        changelogs: [{ ...versionOutputFixture.changelogs[0], previousVersion: 'my-lib/1.0.0', tag: 'my-lib/2.0.0' }],
+        tags: ['other/1.0.0', 'my-lib/2.0.0'],
+      }),
+    );
+    const [ctx] = input.packages.map(createTemplateContext);
+
+    expect(ctx?.compareUrl).toBe('https://github.com/acme/my-lib/compare/my-lib/1.0.0...my-lib/2.0.0');
+  });
+
+  it.each([
+    [
+      "the update's tag",
+      { updates: [{ packageName: 'my-lib', newVersion: '2.0.0', filePath: 'package.json', tag: 'my-lib/2.0.0' }] },
+    ],
+    ['the only tag when there are no updates', { updates: undefined }],
+  ])('should fall back to %s for older version output', (_, extra) => {
+    const input = parseVersionOutput(
+      JSON.stringify({
+        ...versionOutputFixture,
+        ...extra,
+        changelogs: [{ ...versionOutputFixture.changelogs[0], previousVersion: 'my-lib/1.0.0' }],
+        tags: ['my-lib/2.0.0'],
+      }),
+    );
+    const [ctx] = input.packages.map(createTemplateContext);
+
+    expect(ctx?.compareUrl).toBe('https://github.com/acme/my-lib/compare/my-lib/1.0.0...my-lib/2.0.0');
   });
 
   it('should populate compareUrls in document context', () => {
     const input = parseVersionOutput(JSON.stringify(versionOutputFixture));
     const contexts = input.packages.map(createTemplateContext);
-    const doc = createDocumentContext(contexts, 'https://github.com/acme/my-lib');
+    const doc = createDocumentContext(contexts, 'https://github.com/acme/my-lib', { refs: 'link' });
 
     expect(doc.compareUrls).toBeDefined();
-    expect(doc.compareUrls?.['2.0.0']).toBe('https://github.com/acme/my-lib/compare/1.0.0...2.0.0');
+    expect(doc.compareUrls?.['2.0.0']).toBe('https://github.com/acme/my-lib/compare/v1.0.0...v2.0.0');
   });
 });
 
-// ---------------------------------------------------------------------------
-// compareUrl generation by platform
-// ---------------------------------------------------------------------------
-
 describe('compareUrl: platform detection', () => {
-  function makeCtx(repoUrl: string) {
+  function makeCtx(repoUrl: string, previousVersion = 'v1.0.0') {
     return createTemplateContext({
       packageName: 'pkg',
       version: '2.0.0',
-      previousVersion: 'v1.0.0',
-      revisionRange: 'v1.0.0..HEAD',
+      previousVersion,
+      revisionRange: `${previousVersion}..HEAD`,
       repoUrl,
       date: '2026-01-01',
       entries: [],
@@ -107,17 +108,29 @@ describe('compareUrl: platform detection', () => {
 
   it('should generate GitHub compare URL', () => {
     const ctx = makeCtx('https://github.com/org/repo');
-    expect(ctx.compareUrl).toBe('https://github.com/org/repo/compare/1.0.0...2.0.0');
+    expect(ctx.compareUrl).toBe('https://github.com/org/repo/compare/v1.0.0...v2.0.0');
   });
 
   it('should generate GitLab compare URL', () => {
     const ctx = makeCtx('https://gitlab.com/org/repo');
-    expect(ctx.compareUrl).toBe('https://gitlab.com/org/repo/-/compare/1.0.0...2.0.0');
+    expect(ctx.compareUrl).toBe('https://gitlab.com/org/repo/-/compare/v1.0.0...v2.0.0');
   });
 
   it('should generate Bitbucket compare URL', () => {
     const ctx = makeCtx('https://bitbucket.org/org/repo');
-    expect(ctx.compareUrl).toBe('https://bitbucket.org/org/repo/branches/compare/1.0.0..2.0.0');
+    expect(ctx.compareUrl).toBe('https://bitbucket.org/org/repo/branches/compare/v1.0.0..v2.0.0');
+  });
+
+  it('should keep unprefixed tags unprefixed', () => {
+    expect(makeCtx('https://github.com/org/repo', '1.0.0').compareUrl).toBe(
+      'https://github.com/org/repo/compare/1.0.0...2.0.0',
+    );
+    expect(makeCtx('https://gitlab.com/org/repo', '1.0.0').compareUrl).toBe(
+      'https://gitlab.com/org/repo/-/compare/1.0.0...2.0.0',
+    );
+    expect(makeCtx('https://bitbucket.org/org/repo', '1.0.0').compareUrl).toBe(
+      'https://bitbucket.org/org/repo/branches/compare/1.0.0..2.0.0',
+    );
   });
 
   it('should generate compare URL for package-specific version tags', () => {
@@ -166,9 +179,6 @@ describe('compareUrl: platform detection', () => {
   });
 
   it('should generate compare URL for sanitized "@v" package-specific tags', () => {
-    // formatTag strips "@scope/" -> "scope-name", so a `${packageName}@v${version}` template
-    // yields "zubridge-electron@v3.0.0". The raw "@zubridge/electron" never appears in the tag,
-    // so the `to` ref must be derived from the tag's own prefix, not the package name.
     const ctx = createTemplateContext({
       packageName: '@zubridge/electron',
       version: '3.1.0',
@@ -211,95 +221,6 @@ describe('compareUrl: platform detection', () => {
     expect(ctx.compareUrl).toBeUndefined();
   });
 });
-
-// ---------------------------------------------------------------------------
-// conventional-changelog parser
-// ---------------------------------------------------------------------------
-
-describe('Parser: conventional-changelog', () => {
-  it('should extract all versions', () => {
-    const result = parseConventionalChangelog(sampleChangelog, 'my-lib');
-    expect(result.source).toBe('conventional-changelog');
-    expect(result.packages).toHaveLength(2);
-    expect(result.packages[0]?.version).toBe('2.0.0');
-    expect(result.packages[1]?.version).toBe('1.0.0');
-  });
-
-  it('should parse dates', () => {
-    const result = parseConventionalChangelog(sampleChangelog, 'my-lib');
-    expect(result.packages[0]?.date).toBe('2026-01-15');
-    expect(result.packages[1]?.date).toBe('2025-09-15');
-  });
-
-  it('should set previousVersion from the next block', () => {
-    const result = parseConventionalChangelog(sampleChangelog, 'my-lib');
-    expect(result.packages[0]?.previousVersion).toBe('1.0.0');
-    expect(result.packages[1]?.previousVersion).toBeNull();
-  });
-
-  it('should normalise Added entries', () => {
-    const result = parseConventionalChangelog(sampleChangelog, 'my-lib');
-    const added = result.packages[0]?.entries.filter((e) => e.type === 'added') ?? [];
-    expect(added.length).toBeGreaterThanOrEqual(1);
-    expect(added.some((e) => e.description === 'New plugin system')).toBe(true);
-  });
-
-  it('should extract scope', () => {
-    const result = parseConventionalChangelog(sampleChangelog, 'my-lib');
-    const apiEntry = result.packages[0]?.entries.find((e) => e.scope === 'api');
-    expect(apiEntry).toBeDefined();
-    expect(apiEntry?.description).toBe('Batch operations');
-  });
-
-  it('should extract issue IDs', () => {
-    const result = parseConventionalChangelog(sampleChangelog, 'my-lib');
-    const fixedEntry = result.packages[0]?.entries.find((e) => e.type === 'fixed');
-    expect(fixedEntry?.issueIds).toContain('#38');
-  });
-
-  it('should NOT label a trailing (#N) as the PR when parsing existing changelog text', () => {
-    const result = parseConventionalChangelog(sampleChangelog, 'my-lib');
-    // `- **api**: Batch operations (#42)` — in an existing/external changelog a trailing (#42) is
-    // ambiguous (could be an issue), and there's no commit signal, so prNumber is not inferred here.
-    // It still lands in issueIds as a generic ref. PR detection only happens in the commit parsers.
-    const apiEntry = result.packages[0]?.entries.find((e) => e.scope === 'api');
-    expect(apiEntry?.prNumber).toBeUndefined();
-    expect(apiEntry?.issueIds).toContain('#42');
-  });
-
-  it('should round-trip: parse → render → contains version', () => {
-    const result = parseConventionalChangelog(sampleChangelog, 'my-lib');
-    const contexts = result.packages.map(createTemplateContext);
-    const markdown = renderMarkdown(contexts);
-
-    expect(markdown).toContain('## [2.0.0]');
-    expect(markdown).toContain('## 1.0.0'); // no brackets: no previousVersion
-    expect(markdown).toContain('New plugin system');
-    expect(markdown).toContain('Initial release');
-  });
-
-  it('should parse a real fixture file', () => {
-    const fixturePath = path.join(process.cwd(), 'test', 'fixtures', 'sample-changelog.md');
-    const result = parseConventionalChangelogFile(fixturePath, 'my-lib');
-    expect(result.packages.length).toBeGreaterThanOrEqual(3);
-
-    const v2 = result.packages.find((p) => p.version === '2.0.0');
-    expect(v2).toBeDefined();
-    expect(v2?.entries.some((e) => e.breaking)).toBe(true);
-  });
-
-  it('should throw on empty content', () => {
-    expect(() => parseConventionalChangelog('', 'pkg')).toThrow();
-  });
-
-  it('should throw when no version headers found', () => {
-    expect(() => parseConventionalChangelog('# Just a title\nSome text.', 'pkg')).toThrow();
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Monorepo: aggregation and splitting
-// ---------------------------------------------------------------------------
 
 describe('Monorepo: aggregation and splitting', () => {
   const pkgA = createTemplateContext({
@@ -347,10 +268,8 @@ describe('Monorepo: aggregation and splitting', () => {
   it('should render root changelog with per-package sections with package names in headers', () => {
     const markdown = renderMarkdown([pkgA, pkgB], { includePackageName: true });
 
-    // Each package gets its own version header with package name
     expect(markdown).toContain('## @acme/core@1.0.0');
     expect(markdown).toContain('## @acme/ui@1.0.0');
-    // Entries are in their respective sections
     expect(markdown).toContain('- Core init');
     expect(markdown).toContain('- Button alignment');
   });

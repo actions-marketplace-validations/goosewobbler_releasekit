@@ -2,7 +2,7 @@ import { debug, warn } from '@releasekit/core';
 import { createGitHubForge, type Forge, forgeErrorStatus } from '@releasekit/forge';
 import type { PRContext } from '../../core/types.js';
 
-const BODY_CAP = 2048;
+export const BODY_CAP = 2048;
 
 function stripHtmlComments(input: string): string {
   let result = '';
@@ -29,10 +29,14 @@ function stripDetailsTags(input: string): string {
       const tagEnd = lower.indexOf('>', i);
       i = tagEnd === -1 ? input.length : tagEnd + 1;
     } else if (lower.startsWith('</details>', i)) {
-      if (depth > 0) depth--;
+      if (depth > 0) {
+        depth--;
+      }
       i += 10;
     } else {
-      if (depth === 0) result += input[i];
+      if (depth === 0) {
+        result += input[i];
+      }
       i++;
     }
   }
@@ -41,13 +45,15 @@ function stripDetailsTags(input: string): string {
 
 function sanitiseBody(raw: string): string {
   return stripDetailsTags(stripHtmlComments(raw))
-    .replace(/!\[.*?\]\(.*?\)/g, '') // strip images
-    .replace(/\n{3,}/g, '\n\n') // collapse blank lines
+    .replace(/!\[.*?\]\(.*?\)/g, '')
+    .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
 
 function truncateBody(body: string): string {
-  if (body.length <= BODY_CAP) return body;
+  if (body.length <= BODY_CAP) {
+    return body;
+  }
 
   // Prefer truncating at a heading boundary
   const headingPos = body.lastIndexOf('\n#', BODY_CAP);
@@ -74,17 +80,23 @@ export async function fetchPullRequestContext(
         try {
           const issue = await forge.getIssue(number);
           if (!issue.isPullRequest) {
-            cache.set(number, null); // cache as "not a PR" to avoid re-fetching
+            cache.set(number, null);
             return;
           }
           const body = truncateBody(sanitiseBody(issue.body));
-          cache.set(number, { number, title: issue.title, body });
+          cache.set(number, {
+            number,
+            title: issue.title,
+            body,
+            author: issue.author,
+            authorAssociation: issue.authorAssociation,
+          });
         } catch (error) {
           const status = forgeErrorStatus(error);
           if (status === 401 || status === 403) {
             warn(`GitHub API auth error fetching PR #${number} (${status}): check GITHUB_TOKEN permissions`);
           } else if (status === 404) {
-            cache.set(number, null); // not found — avoid re-fetching
+            cache.set(number, null);
           } else {
             debug(`Failed to fetch PR #${number}: ${error instanceof Error ? error.message : String(error)}`);
           }

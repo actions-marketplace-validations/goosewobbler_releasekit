@@ -1,13 +1,17 @@
-import { type LoadOptions, loadPublishConfig } from '@releasekit/config';
-import { type PublishConfig, toPublishConfig } from './types.js';
+import {
+  configuredRefsMode,
+  type LoadOptions,
+  loadPublishConfig,
+  loadConfig as loadReleaseKitConfig,
+} from '@releasekit/config';
+import { getDefaultConfig, type PublishConfig, toPublishConfig } from './types.js';
 
-export { type LoadOptions, type PublishConfig, toPublishConfig };
+export { getDefaultConfig, type LoadOptions, type PublishConfig, toPublishConfig };
 
 export function loadConfig(options?: LoadOptions): PublishConfig {
-  const baseConfig = loadPublishConfig(options);
-  return toPublishConfig(baseConfig);
-}
-
-export function getDefaultConfig(): PublishConfig {
-  return toPublishConfig(undefined);
+  const releaseKitConfig = loadReleaseKitConfig(options);
+  return toPublishConfig(loadPublishConfig(options), {
+    changelogRefs: configuredRefsMode(releaseKitConfig.notes),
+    tagTemplate: releaseKitConfig.version?.tagTemplate,
+  });
 }

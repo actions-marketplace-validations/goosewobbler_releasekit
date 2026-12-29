@@ -1,4 +1,5 @@
-import type { VersionOutput } from '@releasekit/core';
+import type { ReleaseType, VersionOutput } from '@releasekit/core';
+import type { Workspace } from '@releasekit/version';
 import type { ReleaseOptions, ReleaseOutput } from './types.js';
 
 export interface NotesStepResult {
@@ -7,7 +8,8 @@ export interface NotesStepResult {
   files: string[];
 }
 
-export async function runVersionStep(options: ReleaseOptions): Promise<VersionOutput> {
+/** Skips discovery when given a `workspace` loaded from the same project and config. */
+export async function runVersionStep(options: ReleaseOptions, workspace?: Workspace): Promise<VersionOutput> {
   const { loadConfig, VersionEngine, enableJsonOutput, getJsonData } = await import('@releasekit/version');
 
   enableJsonOutput(options.dryRun);
@@ -17,7 +19,7 @@ export async function runVersionStep(options: ReleaseOptions): Promise<VersionOu
   const targets: string[] = options.target ? options.target.split(',').map((t) => t.trim()) : [];
 
   const runOptions = {
-    bump: options.bump as import('semver').ReleaseType | undefined,
+    bump: options.bump as ReleaseType | undefined,
     prerelease: options.prerelease,
     stable: options.stable,
     graduate: options.graduate,
@@ -29,44 +31,39 @@ export async function runVersionStep(options: ReleaseOptions): Promise<VersionOu
     baseRef: options.baseRef,
     includePrerequisites: options.includePrerequisites,
     exclude: options.exclude,
+    skipReleasedAfter: options.skipReleasedAfter,
   };
 
-  const engine = new VersionEngine(config, runOptions);
-  const pkgsResult = await engine.getWorkspacePackages();
-  const resolvedCount = pkgsResult.packages.length;
+  const engine = new VersionEngine(config, runOptions, workspace);
+  const packages = await engine.getWorkspacePackages();
+  const resolvedCount = packages.length;
 
   if (resolvedCount === 0) {
     throw new Error('No packages found in workspace');
   }
 
-  const hasGroups = config.groups && Object.keys(config.groups).length > 0;
-  const effectiveSync = options.sync || config.sync;
-  if (hasGroups && !effectiveSync) {
-    engine.setStrategy('group');
-    await engine.run(pkgsResult, targets);
-  } else if (effectiveSync) {
-    engine.setStrategy('sync');
-    await engine.run(pkgsResult);
-  } else if (resolvedCount === 1) {
-    engine.setStrategy('single');
-    await engine.run(pkgsResult);
-  } else {
-    engine.setStrategy('async');
-    await engine.run(pkgsResult, targets);
-  }
+  await engine.run();
 
   return getJsonData() as VersionOutput;
 }
 
-export async function runNotesStep(versionOutput: VersionOutput, options: ReleaseOptions): Promise<NotesStepResult> {
+export async function runNotesStep(
+  versionOutput: VersionOutput,
+  options: ReleaseOptions,
+  { linkReleases = true }: { linkReleases?: boolean } = {},
+): Promise<NotesStepResult> {
   const { versionOutputToChangelogInput, runPipeline, loadConfig } = await import('@releasekit/notes');
 
   const config = loadConfig(options.projectDir, options.config);
+  if (!linkReleases) {
+    config.githubRelease = undefined;
+  }
 
   const input = versionOutputToChangelogInput(versionOutput);
   const result = await runPipeline(input, config, options.dryRun, {
     skipReleaseNotes: options.skipReleaseNotes,
     skipChangelogs: options.skipChangelogs,
+    releaseNotesFor: options.releaseNotesFor,
   });
 
   return { packageNotes: result.packageNotes, releaseNotes: result.releaseNotes, files: result.files };
@@ -80,7 +77,7 @@ export async function runPublishStep(
 ): Promise<ReleaseOutput['publishOutput']> {
   const { runPipeline, loadConfig } = await import('@releasekit/publish');
 
-  const config = loadConfig({ configPath: options.config });
+  const config = loadConfig({ cwd: options.projectDir, configPath: options.config });
 
   if (options.branch) {
     config.git.branch = options.branch;

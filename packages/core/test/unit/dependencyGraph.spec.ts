@@ -5,7 +5,6 @@ function pkg(name: string, deps: string[], ecosystem: GraphPackage['ecosystem'] 
   return { name, dir: `/ws/${name}`, ecosystem, deps };
 }
 
-// core <- utils, core <- types, {utils,types} <- app; `left-pad` is an external (non-workspace) dep.
 const workspace: GraphPackage[] = [
   pkg('core', []),
   pkg('utils', ['core']),
@@ -51,10 +50,19 @@ describe('buildDependencyGraph', () => {
   });
 
   it('should only consider edges among the requested names in topologicalOrder', () => {
-    // app depends on core only transitively (via utils/types) — with those excluded there is no
-    // direct edge, so both are roots and the subset is returned intact.
+    // app reaches core only via utils/types, so with those excluded neither depends on the other.
     const g = buildDependencyGraph(workspace);
-    expect(g.topologicalOrder(['app', 'core']).sort()).toEqual(['app', 'core']);
+    expect(g.topologicalOrder(['app', 'core'])).toEqual(['app', 'core']);
+  });
+
+  it('should not wait for a dependency left out of the requested names', () => {
+    const g = buildDependencyGraph([pkg('core', []), pkg('utils', ['core']), pkg('app', ['utils'])]);
+    expect(g.topologicalOrder(['app', 'utils'])).toEqual(['utils', 'app']);
+  });
+
+  it('should emit a package only after dependencies at uneven depths', () => {
+    const g = buildDependencyGraph([pkg('c', []), pkg('a', []), pkg('b', ['c']), pkg('app', ['a', 'b'])]);
+    expect(g.topologicalOrder(['app', 'a', 'c', 'b'])).toEqual(['a', 'c', 'b', 'app']);
   });
 
   it('should drop names that are not in the graph', () => {

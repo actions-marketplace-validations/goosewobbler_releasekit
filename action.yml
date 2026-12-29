@@ -12,32 +12,32 @@ inputs:
     required: false
     default: preview
   config:
-    description: Path to releasekit config file
+    description: Path to the releasekit config file, relative to project-dir
     required: false
   project-dir:
     description: Project directory to run in
     required: false
     default: .
   dry-run:
-    description: Dry-run mode
+    description: Dry-run for release, preview and backfill; other modes fail if it's set
     required: false
-    default: "false"
+    default: 'false'
   json:
     description: Enable JSON output (release mode)
     required: false
-    default: "false"
+    default: 'false'
   verbose:
     description: Enable verbose logging
     required: false
-    default: "false"
+    default: 'false'
   quiet:
     description: Suppress non-error output
     required: false
-    default: "false"
+    default: 'false'
   skip-checkout:
-    description: "Skip repository checkout (assume repo is already checked out). WARNING: Ensure repository has full git history (fetch-depth: 0) for proper version-bumping logic. Shallow clones may cause incorrect version bumps or silent failures."
+    description: 'Skip repository checkout (assume repo is already checked out). WARNING: Ensure repository has full git history (fetch-depth: 0) for proper version-bumping logic. Shallow clones may cause incorrect version bumps or silent failures.'
     required: false
-    default: "false"
+    default: 'false'
 
   bump:
     description: Force bump type (patch|minor|major|prerelease)
@@ -48,11 +48,11 @@ inputs:
   stable:
     description: Graduate prerelease packages to stable without bumping
     required: false
-    default: "false"
+    default: 'false'
   sync:
     description: Use synchronized versioning
     required: false
-    default: "false"
+    default: 'false'
   target:
     description: Target packages (comma-separated)
     required: false
@@ -65,42 +65,50 @@ inputs:
   node-version:
     description: Node.js version
     required: false
-    default: "20"
+    default: '24'
+  github-token:
+    description: GitHub token for API calls and git pushes (defaults to the workflow token)
+    required: false
+    default: ${{ github.token }}
   npm-auth:
     description: NPM auth method (auto|oidc|token)
     required: false
     default: auto
   npm-token:
-    description: NPM token for publishing (or use NPM_TOKEN input)
+    description: npm token for publishing without OIDC (defaults to the job's NPM_TOKEN)
     required: false
   skip-notes:
     description: Skip changelog generation
     required: false
-    default: "false"
+    default: 'false'
   skip-publish:
     description: Skip registry publishing and git operations
     required: false
-    default: "false"
+    default: 'false'
   skip-git:
     description: Skip git commit/tag/push
     required: false
-    default: "false"
+    default: 'false'
   skip-github-release:
     description: Skip GitHub release creation
     required: false
-    default: "false"
+    default: 'false'
   skip-verification:
     description: Skip post-publish verification
     required: false
-    default: "false"
+    default: 'false'
   ssh-key:
-    description: SSH deploy key for git push (enables SSH checkout when not dry-run)
+    description: SSH deploy key for git pushes, used instead of github-token
     required: false
 
   reconcile:
-    description: "Bypass the skip-pattern guard in standing-pr-update mode (for post-release reconcile runs, where HEAD is a release commit)"
+    description: 'Bypass the skip-pattern guard in standing-pr-update mode (for post-release reconcile runs, where HEAD is a release commit), and analyse the latest origin/<base> rather than the checkout'
     required: false
-    default: "false"
+    default: 'false'
+  ack:
+    description: 'In standing-pr-update mode, show an in-progress banner on the standing PR while a label edit, body edit or dispatched run updates it'
+    required: false
+    default: 'false'
 
   pr:
     description: Pull request number (preview mode; standing-pr-publish mode when not triggered by a pull_request event)
@@ -114,18 +122,18 @@ inputs:
   preview-stable:
     description: Force stable preview
     required: false
-    default: "false"
+    default: 'false'
   preview-dry-run:
     description: Print preview markdown without posting
     required: false
-    default: "false"
+    default: 'false'
   preview-target:
     description: Target packages in preview mode (comma-separated)
     required: false
   summary:
     description: Write GITHUB_STEP_SUMMARY markdown
     required: false
-    default: "true"
+    default: 'true'
 
   package:
     description: Package to backfill (backfill mode; defaults to the package.json name at `path`)
@@ -136,7 +144,7 @@ inputs:
   all:
     description: Backfill every package in the workspace (backfill mode)
     required: false
-    default: "false"
+    default: 'false'
   from:
     description: Earliest version to backfill, inclusive (backfill mode)
     required: false
@@ -146,15 +154,15 @@ inputs:
   update-releases:
     description: Update matching GitHub release bodies via `gh release edit` (backfill mode)
     required: false
-    default: "false"
+    default: 'false'
   only-missing:
     description: With update-releases, skip releases already carrying releasekit notes (backfill mode)
     required: false
-    default: "false"
+    default: 'false'
   apply:
     description: Apply changes instead of a dry-run preview (backfill mode)
     required: false
-    default: "false"
+    default: 'false'
 
 outputs:
   success:
@@ -188,7 +196,7 @@ outputs:
     description: Whether the release should be a stable graduation (gate mode, release:graduate label)
     value: ${{ steps.run.outputs.gate-stable }}
   has-changes:
-    description: "Whether a release has changes (release mode, requires json: true)"
+    description: 'Whether a release has changes (release mode, requires json: true)'
     value: ${{ steps.run.outputs.has-changes }}
   version-output:
     description: Version output JSON (release mode)
@@ -209,27 +217,76 @@ outputs:
 runs:
   using: composite
   steps:
+    # Push credentials (the SSH key or github-token) are persisted only for a run that pushes, so a PR preview's
+    # later steps can't read them. An applied backfill counts: a follow-up step commits its files.
+    - name: Resolve push access
+      id: access
+      shell: bash
+      run: |
+        lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+        case "$INPUT_MODE" in
+          release | standing-pr-update | standing-pr-publish | refresh-after-release) pushes=true ;;
+          backfill) [ "$(lower "$INPUT_APPLY")" = true ] && pushes=true || pushes=false ;;
+          *) pushes=false ;;
+        esac
+        [ "$(lower "$INPUT_DRY_RUN")" = true ] && pushes=false
+        echo "pushes=$pushes" >> "$GITHUB_OUTPUT"
+      env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_DRY_RUN: ${{ inputs.dry-run }}
+        INPUT_APPLY: ${{ inputs.apply }}
+
     - name: Checkout (SSH)
-      if: ${{ inputs.skip-checkout != 'true' && inputs.ssh-key != '' && inputs.dry-run != 'true' && inputs.mode != 'gate' }}
-      uses: actions/checkout@v7
+      if: ${{ inputs.skip-checkout != 'true' && inputs.ssh-key != '' && steps.access.outputs.pushes == 'true' }}
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         ssh-key: ${{ inputs.ssh-key }}
         fetch-depth: 0
 
-    - name: Checkout (read-only)
-      if: ${{ inputs.skip-checkout != 'true' && (inputs.ssh-key == '' || inputs.dry-run == 'true' || inputs.mode == 'gate') }}
-      uses: actions/checkout@v7
+    - name: Checkout (HTTPS)
+      if: ${{ inputs.skip-checkout != 'true' && (inputs.ssh-key == '' || steps.access.outputs.pushes != 'true') }}
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         fetch-depth: 0
+        # An empty input (a secret unset on a fork run) falls back to the workflow token.
+        token: ${{ steps.access.outputs.pushes == 'true' && inputs.github-token || github.token }}
+
+    # pnpm/action-setup fails if given a version that differs from the repo's pin, so only a repo with no pin
+    # (npm, Dart or Rust) gets the action's own. Without Node yet, a packageManager grep stands in for the check.
+    - name: Resolve pnpm setup
+      id: pnpm-setup
+      shell: bash
+      run: |
+        manifest="$GITHUB_WORKSPACE/package.json"
+        pinned=false
+        if command -v node >/dev/null; then
+          node -e '
+            const m = require(process.argv[1]);
+            const d = m.devEngines?.packageManager;
+            process.exit(String(m.packageManager).startsWith("pnpm@") || (d?.name === "pnpm" && d.version) ? 0 : 1);
+          ' "$manifest" 2>/dev/null && pinned=true
+        else
+          grep -Eqs '"packageManager"[[:space:]]*:[[:space:]]*"pnpm@' "$manifest" && pinned=true
+        fi
+        if [ "$pinned" != true ]; then
+          echo "version=$(sed -nE 's/.*"packageManager"[[:space:]]*:[[:space:]]*"pnpm@([^"+]*).*/\1/p' "$GITHUB_ACTION_PATH/package.json")" >> "$GITHUB_OUTPUT"
+        fi
+        # Only a pnpm lockfile can key setup-node's cache.
+        if [ -f "$GITHUB_WORKSPACE/pnpm-lock.yaml" ]; then
+          echo "cache=pnpm" >> "$GITHUB_OUTPUT"
+        fi
 
     - name: Setup pnpm
-      uses: pnpm/action-setup@v6
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      with:
+        version: ${{ steps.pnpm-setup.outputs.version }}
 
     - name: Setup Node
-      uses: actions/setup-node@v7
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
       with:
         node-version: ${{ inputs.node-version }}
-        cache: 'pnpm'
+        cache: ${{ steps.pnpm-setup.outputs.cache }}
+        package-manager-cache: false
 
     - name: Install action runtime deps
       run: pnpm install --frozen-lockfile
@@ -266,13 +323,15 @@ runs:
     - name: Run ReleaseKit action
       id: run
       shell: bash
-      working-directory: ${{ inputs.project-dir || '.' }}
       run: |
-        echo "Current directory: $(pwd)"
-        echo "Git status:"
-        git status --porcelain || echo "Not a git repository"
-        echo "Git config:"
-        git config --list --local | head -10
+        (
+          cd "${INPUT_PROJECT_DIR:-.}" 2>/dev/null || exit 0
+          echo "Current directory: $(pwd)"
+          echo "Git status:"
+          git status --porcelain || echo "Not a git repository"
+          echo "Git config:"
+          git config --list --local | head -10 || true
+        )
         echo "Environment:"
         echo "INPUT_TARGET: $INPUT_TARGET"
         echo "INPUT_DRY_RUN: $INPUT_DRY_RUN"
@@ -320,6 +379,7 @@ runs:
         INPUT_SKIP_GITHUB_RELEASE: ${{ inputs.skip-github-release }}
         INPUT_SKIP_VERIFICATION: ${{ inputs.skip-verification }}
         INPUT_RECONCILE: ${{ inputs.reconcile }}
+        INPUT_ACK: ${{ inputs.ack }}
         INPUT_PR: ${{ inputs.pr }}
         INPUT_REPO: ${{ inputs.repo }}
         INPUT_PREVIEW_PRERELEASE: ${{ inputs.preview-prerelease }}
@@ -335,7 +395,8 @@ runs:
         INPUT_UPDATE_RELEASES: ${{ inputs.update-releases }}
         INPUT_ONLY_MISSING: ${{ inputs.only-missing }}
         INPUT_APPLY: ${{ inputs.apply }}
-        GITHUB_TOKEN: ${{ github.token }}
-        NPM_TOKEN: ${{ inputs.npm-token }}
+        GITHUB_TOKEN: ${{ inputs.github-token || github.token }}
+        # gh prefers GH_TOKEN over GITHUB_TOKEN.
+        GH_TOKEN: ${{ inputs.github-token || github.token }}
         VERBOSE: ${{ inputs.verbose }}
         OLLAMA_API_KEY: ${{ env.OLLAMA_API_KEY }}

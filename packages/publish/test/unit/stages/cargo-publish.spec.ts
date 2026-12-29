@@ -15,8 +15,7 @@ vi.mock('../../../src/utils/exec.js', async () => {
   };
 });
 
-// The cargo stage's working-dir dirty-check goes through `@releasekit/git`. Seed the fake per test;
-// the default (empty status) reads as a clean tree.
+// The cargo stage's working-dir dirty-check goes through `@releasekit/git`.
 let fakeGit: FakeGit;
 vi.mock('@releasekit/git', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@releasekit/git')>();
@@ -82,7 +81,6 @@ describe('cargo-publish stage', () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
-    // Reset default mock return values after clearAllMocks
     const { execCommand } = await import('../../../src/utils/exec.js');
     const { hasCargoAuth } = await import('../../../src/utils/auth.js');
     vi.mocked(execCommand).mockResolvedValue({ stdout: '', stderr: '', exitCode: 0 });
@@ -103,8 +101,11 @@ describe('cargo-publish stage', () => {
   it('should skip when cargo disabled', async () => {
     const { execCommand } = await import('../../../src/utils/exec.js');
     const dir = createTmpDir();
+    const crateDir = path.join(dir, 'crates', 'my-crate');
+    fs.mkdirSync(crateDir, { recursive: true });
+    fs.writeFileSync(path.join(crateDir, 'Cargo.toml'), '[package]\nname = "my-crate"\nversion = "0.5.0"\n');
     const config = getDefaultConfig();
-    // cargo.enabled defaults to false
+    config.cargo.enabled = false;
     const ctx = createContext(dir, { config });
 
     await runCargoPublishStage(ctx);
@@ -122,7 +123,6 @@ describe('cargo-publish stage', () => {
     const ctx = createContext(dir);
     await runCargoPublishStage(ctx);
 
-    // execCommand should have been called for cargo publish
     const publishCalls = vi
       .mocked(execCommand)
       .mock.calls.filter((c) => c[0] === 'cargo' && (c[1] as string[])[0] === 'publish');
@@ -223,7 +223,7 @@ describe('cargo-publish stage', () => {
 
     const ctx = createContext(dir);
     await expect(runCargoPublishStage(ctx)).rejects.toThrow();
-    expect(publishCalls).toBe(1); // permanent error, no retries
+    expect(publishCalls).toBe(1);
   });
 
   it('should retry a transient cargo publish error and succeed, recording attempts', async () => {
@@ -332,7 +332,6 @@ describe('cargo-publish stage', () => {
     fs.mkdirSync(crateDir, { recursive: true });
     fs.writeFileSync(path.join(crateDir, 'Cargo.toml'), '[package]\nname = "my-crate"\nversion = "0.5.0"\n');
 
-    // Seed git status to report a dirty working directory
     seedGit({ status: 'M some-file.txt' });
 
     const ctx = createContext(dir);
@@ -351,7 +350,6 @@ describe('cargo-publish stage', () => {
     fs.mkdirSync(crateDir, { recursive: true });
     fs.writeFileSync(path.join(crateDir, 'Cargo.toml'), '[package]\nname = "my-crate"\nversion = "0.5.0"\n');
 
-    // Seed git status to report a clean working directory (default, but explicit here)
     seedGit({ status: '' });
 
     const ctx = createContext(dir);
@@ -397,6 +395,28 @@ describe('cargo-publish stage', () => {
     expect(fetchMock).toHaveBeenCalledOnce();
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect((init?.headers as Record<string, string>)?.['User-Agent']).toMatch(/releasekit/);
+  });
+
+  it.each(['publish = false', 'publish = []'])('should skip a crate with %s', async (publishLine) => {
+    const { execCommand } = await import('../../../src/utils/exec.js');
+    const dir = createTmpDir();
+    const pkgDir = path.join(dir, 'packages', 'napi');
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.writeFileSync(path.join(pkgDir, 'package.json'), '{"name":"napi","version":"1.0.0"}');
+    fs.writeFileSync(path.join(pkgDir, 'Cargo.toml'), `[package]\nname = "napi"\nversion = "1.0.0"\n${publishLine}\n`);
+
+    const ctx = createContext(dir, {
+      input: {
+        dryRun: false,
+        updates: [{ packageName: 'napi', newVersion: '1.1.0', filePath: 'packages/napi/package.json' }],
+        changelogs: [],
+        tags: [],
+      },
+    });
+    await runCargoPublishStage(ctx);
+
+    expect(vi.mocked(execCommand).mock.calls.filter((c) => c[0] === 'cargo')).toHaveLength(0);
+    expect(ctx.output.cargo).toHaveLength(0);
   });
 
   it('should skip packages without Cargo.toml', async () => {

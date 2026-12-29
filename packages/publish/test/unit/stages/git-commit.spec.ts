@@ -1,12 +1,11 @@
 import { createFakeGit, type FakeGit, type FakeGitSeed } from '@releasekit/git';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getDefaultConfig } from '../../../src/config.js';
+import { publishDidChange } from '../../../src/output.js';
 import { runGitCommitStage } from '../../../src/stages/git-commit.js';
 import type { PipelineContext } from '../../../src/types.js';
 
-// Drive the stage through a seeded FakeGit. `createGitCli()` resolves to the fake we seed per test,
-// so we can assert on its recorders (`added`/`committed`/`tagged`) and seeded reads (`refExists`,
-// `log`, `headSha`).
+// `createGitCli()` resolves to the FakeGit seeded per test.
 let fakeGit: FakeGit;
 vi.mock('@releasekit/git', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@releasekit/git')>();
@@ -49,14 +48,20 @@ function createContext(overrides?: Partial<PipelineContext>): PipelineContext {
       git: { committed: false, tags: [], pushed: false },
       npm: [],
       cargo: [],
+      pub: [],
       verification: [],
       githubReleases: [],
+      publishSucceeded: false,
     },
     ...overrides,
   };
 }
 
 describe('git-commit stage', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     // Default: tag does not exist, so a fresh tag is created.
@@ -76,6 +81,29 @@ describe('git-commit stage', () => {
 
     expect(ctx.output.git.committed).toBe(true);
     expect(ctx.output.git.tags).toEqual(['foo@v1.0.0']);
+  });
+
+  it('should stage every manifest an update bumped, not just the one it is named after', async () => {
+    const ctx = createContext();
+    ctx.input.updates = [
+      {
+        packageName: 'foo',
+        newVersion: '1.0.0',
+        filePath: 'packages/foo/package.json',
+        files: ['packages/foo/package.json', 'packages/foo/pubspec.yaml'],
+      },
+      { packageName: 'bar', newVersion: '1.0.0', filePath: 'packages/bar/package.json' },
+    ];
+
+    await runGitCommitStage(ctx);
+
+    expect(fakeGit.added).toEqual([
+      [
+        '/test/project/packages/foo/package.json',
+        '/test/project/packages/foo/pubspec.yaml',
+        '/test/project/packages/bar/package.json',
+      ],
+    ]);
   });
 
   it('should skip when no commit message', async () => {
@@ -107,7 +135,7 @@ describe('git-commit stage', () => {
 
     await runGitCommitStage(ctx);
 
-    // No write reached the seam — the dry-run guard short-circuits before the FakeGit op runs.
+    // The dry-run guard short-circuits before the FakeGit op runs.
     expect(fakeGit.added).toHaveLength(0);
     expect(fakeGit.committed).toHaveLength(0);
     expect(fakeGit.tagged).toHaveLength(0);
@@ -134,26 +162,6 @@ describe('git-commit stage', () => {
     expect(ctx.output.git.tags).toEqual(['a@v1.0.0', 'b@v1.0.0']);
   });
 
-  it('should also create baseline tags when present on input', async () => {
-    // Baseline tags live alongside consumer tags: both are created locally and pushed,
-    // but the github-release stage only reads input.tags so baselines don't get a Release.
-    const ctx = createContext({
-      input: {
-        dryRun: false,
-        updates: [{ packageName: 'a', newVersion: '1.0.0', filePath: 'a/package.json' }],
-        changelogs: [],
-        commitMessage: 'release',
-        tags: ['v1.0.0'],
-        baselineTags: ['release/v1.0.0'],
-      },
-    });
-
-    await runGitCommitStage(ctx);
-
-    expect(fakeGit.tagged.map((t) => t.name)).toEqual(['v1.0.0', 'release/v1.0.0']);
-    expect(ctx.output.git.tags).toEqual(['v1.0.0', 'release/v1.0.0']);
-  });
-
   it('should pass skipHooks to commit when skipHooks is true', async () => {
     const ctx = createContext({
       config: {
@@ -170,43 +178,71 @@ describe('git-commit stage', () => {
     expect(fakeGit.committed[0]?.skipHooks).toBe(true);
   });
 
-  describe('tag pre-existence check', () => {
-    it('should skip tag creation when tag already exists at same commit', async () => {
-      // Tag exists, and resolving it (via log) yields the same SHA as HEAD.
+  describe('release commit already at HEAD', () => {
+    it('should reuse the release commit and its tag on a re-run', async () => {
       seedGit({
+        stagedChanges: false,
         existingRefs: ['refs/tags/foo@v1.0.0'],
         headSha: 'abc123',
-        commits: { 'foo@v1.0.0': 'abc123\n' },
+        commits: { HEAD: 'chore: release foo@1.0.0\n', 'foo@v1.0.0': 'abc123\n' },
       });
       const ctx = createContext();
 
       await runGitCommitStage(ctx);
 
-      // Should not create the tag.
+      expect(fakeGit.committed).toHaveLength(0);
       expect(fakeGit.tagged).toHaveLength(0);
-      // But tag should still be tracked in output.
-      expect(ctx.output.git.tags).toContain('foo@v1.0.0');
+      expect(ctx.releaseCommitReused).toBe(true);
+      expect(ctx.output.git.tags).toEqual(['foo@v1.0.0']);
+      expect(ctx.output.git.committed).toBe(false);
+      expect(publishDidChange(ctx.output)).toBe(false);
     });
 
-    it('should throw when tag exists at a different commit', async () => {
-      seedGit({
-        existingRefs: ['refs/tags/foo@v1.0.0'],
-        headSha: 'newsha',
-        commits: { 'foo@v1.0.0': 'oldsha\n' },
-      });
-      const ctx = createContext();
-
-      await expect(runGitCommitStage(ctx)).rejects.toThrow(/already exists at a different commit/);
-    });
-
-    it('should create tag when it does not exist', async () => {
-      // Default seed: no existing refs.
+    it('should create the tag on the reused commit when the tag is missing', async () => {
+      seedGit({ stagedChanges: false, commits: { HEAD: 'chore: release foo@1.0.0\n' } });
       const ctx = createContext();
 
       await runGitCommitStage(ctx);
 
-      expect(fakeGit.tagged).toHaveLength(1);
-      expect(ctx.output.git.tags).toContain('foo@v1.0.0');
+      expect(fakeGit.committed).toHaveLength(0);
+      expect(fakeGit.tagged).toEqual([{ name: 'foo@v1.0.0', message: 'Release foo@v1.0.0' }]);
+      expect(ctx.releaseCommitReused).toBe(true);
+    });
+
+    it.each([
+      ['a body after a blank line', 'chore: release foo@1.0.0\n\n[skip ci]', 'chore: release foo@1.0.0'],
+      ['a second subject line', 'chore: release foo@1.0.0\n[skip ci]', 'chore: release foo@1.0.0 [skip ci]'],
+    ])("should match a message with %s on git's subject", async (_label, message, subject) => {
+      seedGit({ stagedChanges: false, commits: { HEAD: `${subject}\n` } });
+      const ctx = createContext();
+      ctx.input.commitMessage = message;
+
+      await runGitCommitStage(ctx);
+
+      expect(ctx.releaseCommitReused).toBe(true);
+    });
+
+    it('should throw GIT_COMMIT_ERROR when nothing is staged and HEAD is not the release commit', async () => {
+      seedGit({ stagedChanges: false, commits: { HEAD: 'feat: unrelated\n' } });
+      const ctx = createContext();
+
+      await expect(runGitCommitStage(ctx)).rejects.toMatchObject({
+        code: 'GIT_COMMIT_ERROR',
+        message: expect.stringContaining('HEAD ("feat: unrelated") is not the release commit'),
+      });
+      expect(fakeGit.committed).toHaveLength(0);
+      expect(fakeGit.tagged).toHaveLength(0);
+      expect(ctx.releaseCommitReused).toBeUndefined();
+    });
+
+    it('should report a would-be commit in a dry run without consulting the index', async () => {
+      seedGit({ stagedChanges: false });
+      const ctx = createContext({ cliOptions: { ...createContext().cliOptions, dryRun: true } });
+
+      await runGitCommitStage(ctx);
+
+      expect(ctx.output.git.committed).toBe(true);
+      expect(ctx.releaseCommitReused).toBeUndefined();
     });
   });
 
@@ -234,6 +270,19 @@ describe('git-commit stage', () => {
       expect(fakeGit.tagged).toHaveLength(1); // tags still created
       expect(ctx.output.git.committed).toBe(false);
       expect(ctx.output.git.tags).toContain('foo@v1.0.0');
+    });
+
+    it('should tag HEAD with the release tags without a commit message', async () => {
+      seedGit({ headSha: 'merge123' });
+      const ctx = createContext();
+      ctx.cliOptions.skipGitCommit = true;
+      ctx.input = { ...ctx.input, commitMessage: undefined };
+
+      await runGitCommitStage(ctx);
+
+      expect(fakeGit.tagged.map((t) => t.name)).toEqual(['foo@v1.0.0']);
+      expect(ctx.output.git.tags).toEqual(['foo@v1.0.0']);
+      expect(ctx.output.git.commitSha).toBe('merge123');
     });
   });
 });

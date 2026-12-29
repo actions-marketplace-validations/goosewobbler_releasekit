@@ -1,6 +1,6 @@
 {
   "name": "@releasekit/release",
-  "version": "0.41.2",
+  "version": "0.50.0",
   "description": "Unified release pipeline: version, changelog, and publish in a single command",
   "type": "module",
   "module": "./dist/index.js",
@@ -21,9 +21,10 @@
     "build": "tsup",
     "dev": "tsup --watch",
     "clean": "rm -rf dist coverage .turbo",
-    "test": "vitest run",
-    "test:unit": "vitest run --coverage",
-    "test:coverage": "vitest run --coverage",
+    "test": "vitest run --dir test/unit",
+    "test:integration": "vitest run --dir test/integration",
+    "test:unit": "vitest run --dir test/unit",
+    "test:coverage": "vitest run --coverage --dir test",
     "lint": "biome check .",
     "typecheck": "tsc --noEmit"
   },
@@ -60,8 +61,8 @@
     "@releasekit/version": "workspace:*",
     "chalk": "catalog:",
     "commander": "catalog:",
-    "conventional-changelog-angular": "^8.3.1",
-    "conventional-changelog-conventionalcommits": "^9.3.1",
+    "conventional-changelog-angular": "^9.4.3",
+    "conventional-changelog-conventionalcommits": "^10.4.3",
     "jsonc-parser": "catalog:",
     "minimatch": "catalog:",
     "semver": "catalog:",
@@ -78,11 +79,12 @@
     "@types/node": "catalog:",
     "@types/semver": "catalog:",
     "@vitest/coverage-v8": "catalog:",
+    "fast-check": "^5.0.1",
     "tsup": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.12"
   }
 }

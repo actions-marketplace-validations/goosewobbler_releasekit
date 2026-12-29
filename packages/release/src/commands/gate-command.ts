@@ -2,6 +2,7 @@ import { exitCodeForError, setJsonMode, setLogLevel, setQuietMode } from '@relea
 import { Command } from 'commander';
 import { runGate } from '../gate/gate.js';
 import { emitError, emitResult } from './emitResult.js';
+import { enterProjectDir } from './project-dir.js';
 
 export function createGateCommand(): Command {
   return new Command('gate')
@@ -12,11 +13,18 @@ export function createGateCommand(): Command {
     .option('--output <path>', 'Write the JSON result to a file instead of stdout')
     .option('-v, --verbose', 'Verbose logging', false)
     .option('-q, --quiet', 'Suppress non-error output', false)
-    .option('--project-dir <path>', 'Project directory', process.cwd())
+    .option('--project-dir <path>', 'Project directory to run commands in', process.cwd())
+    .hook('preAction', enterProjectDir)
     .action(async (opts) => {
-      if (opts.json) setJsonMode(true);
-      if (opts.verbose) setLogLevel('debug');
-      if (opts.quiet) setQuietMode(true);
+      if (opts.json) {
+        setJsonMode(true);
+      }
+      if (opts.verbose) {
+        setLogLevel('debug');
+      }
+      if (opts.quiet) {
+        setQuietMode(true);
+      }
 
       try {
         const result = await runGate({
@@ -28,7 +36,6 @@ export function createGateCommand(): Command {
           quiet: opts.quiet,
         });
 
-        // gate is a read-only check — it never mutates state, so changed is always false.
         emitResult(result, { json: opts.json, output: opts.output, changed: false });
 
         process.exit(0);

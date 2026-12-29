@@ -75,7 +75,7 @@ describe('Integration: single package', () => {
   });
 
   describe('Breaking change -> major version bump', () => {
-    it('should generate correct changelog entry with breaking marker', () => {
+    it('should list a breaking change under the Breaking section', () => {
       const versionOutput = {
         dryRun: true,
         updates: [
@@ -105,7 +105,7 @@ describe('Integration: single package', () => {
       const markdown = renderMarkdown(contexts);
 
       expect(markdown).toContain('## [1.0.0]');
-      expect(markdown).toContain('**BREAKING**');
+      expect(markdown).toContain('### Breaking\n\n- Redesign API');
     });
   });
 
@@ -177,7 +177,7 @@ describe('Integration: single package', () => {
 
       const markdown = renderMarkdown(contexts);
 
-      // Unbracketed header (no prior version to link), the factual intro line, and the entries.
+      // Unbracketed header: no prior version to link.
       expect(markdown).toContain('## 0.1.0');
       expect(markdown).not.toContain('## [0.1.0]');
       expect(markdown).toContain('_First release of test-single-package._');

@@ -7,13 +7,12 @@ Semantic versioning based on Git history and conventional commits.
 
 ## Features
 
-- **Conventional commits** — automatic version bumps from commit history (`feat:` → minor, `fix:` → patch, `BREAKING CHANGE` → major)
-- **Monorepo support** — sync, single, or independent (async) versioning strategies
-- **npm and Rust** — updates both `package.json` and `Cargo.toml` manifests
-- **Branch patterns** — determine bumps from branch names (e.g. `feature/*` → minor)
+- **Conventional commits** — automatic version bumps from commit history (`feat:` → minor; `fix:`, `perf:` and `revert:` → patch; breaking → major, or minor before 1.0)
+- **Monorepo support** — lockstep (sync), grouped, or independent (async) versioning
+- **npm, Rust and Dart** — updates `package.json`, `Cargo.toml` and `pubspec.yaml` manifests
 - **Package targeting** — version specific packages with `--target`
 - **Prerelease support** — create alpha, beta, or custom prerelease versions
-- **Dry-run mode** — preview changes without modifying files or creating tags
+- **Dry-run mode** — preview changes without modifying files
 - **JSON output** — structured results for piping to `@releasekit/notes` and CI scripts
 - **Package-specific tags** — configurable tag templates per package
 
@@ -31,7 +30,7 @@ npm install -g @releasekit/version
 pnpm add -g @releasekit/version
 ```
 
-> **Note:** This package is ESM only and requires Node.js 20+.
+> **Note:** This package is ESM only and requires Node.js 22.12+.
 
 ## Quick Start
 
@@ -54,51 +53,48 @@ releasekit-version --prerelease beta
 
 ## CLI Reference
 
-| Flag | Description | Default |
-|------|-------------|---------|
-| `--bump <type>` | Force bump type: `patch`, `minor`, `major` | auto |
-| `--prerelease [id]` | Create prerelease version (e.g. `beta`) | — |
-| `--target <packages>` | Target specific packages (comma-separated) | all |
-| `--project-dir <path>` | Project directory | cwd |
-| `--dry-run` | Preview without file changes or git operations | `false` |
-| `--json` | Output results as JSON | `false` |
-| `--strict-reachable` | Only use tags reachable from current commit | `false` |
-| `--verbose` | Verbose logging | `false` |
-| `--quiet` | Suppress non-error output | `false` |
+Flags are in the [CLI reference](../../docs/cli.md#releasekit-version).
 
 ## JSON Output
 
-When using `--json`, the tool outputs structured data including version bumps and changelog entries:
+With `--json` (or `--output <file>`), the result is wrapped in the uniform [CLI envelope](../../docs/cli.md#json-output-contract): `status`, `changed`, `warnings`, and `errors` sit alongside the payload, and the version data itself is at `data`:
 
 ```json
 {
-  "dryRun": true,
-  "updates": [
-    {
-      "packageName": "@scope/core",
-      "newVersion": "1.2.3",
-      "filePath": "/path/to/package.json"
-    }
-  ],
-  "changelogs": [
-    {
-      "packageName": "@scope/core",
-      "version": "1.2.3",
-      "previousVersion": "v1.2.2",
-      "revisionRange": "v1.2.2..HEAD",
-      "repoUrl": "https://github.com/org/repo",
-      "entries": [
-        { "type": "added", "description": "New feature" },
-        { "type": "fixed", "description": "Bug fix" }
-      ]
-    }
-  ],
-  "commitMessage": "chore: release v1.2.3",
-  "tags": ["v1.2.3"]
+  "schemaVersion": 1,
+  "status": "success",
+  "changed": false,
+  "data": {
+    "dryRun": true,
+    "updates": [
+      {
+        "packageName": "@scope/core",
+        "newVersion": "1.2.3",
+        "filePath": "/path/to/package.json"
+      }
+    ],
+    "changelogs": [
+      {
+        "packageName": "@scope/core",
+        "version": "1.2.3",
+        "previousVersion": "v1.2.2",
+        "revisionRange": "v1.2.2..HEAD",
+        "repoUrl": "https://github.com/org/repo",
+        "entries": [
+          { "type": "added", "description": "New feature" },
+          { "type": "fixed", "description": "Bug fix" }
+        ]
+      }
+    ],
+    "commitMessage": "chore: release v1.2.3",
+    "tags": ["v1.2.3"]
+  },
+  "warnings": [],
+  "errors": []
 }
 ```
 
-This JSON is consumed by `@releasekit/notes` for changelog generation and `@releasekit/publish` for the publish pipeline.
+`@releasekit/notes` and `@releasekit/publish` unwrap the envelope on input, so their `--input` and stdin accept this output directly (a bare `data` object is still accepted too). A script reading the output itself should read `.data` — for example `jq '.data.updates[]'`. On failure, `status` is `"error"`, `data` is `null`, and `errors[]` carries a machine-readable `code`.
 
 ## Configuration
 
@@ -107,47 +103,22 @@ Configure via `releasekit.config.json`:
 ```json
 {
   "version": {
-    "preset": "conventionalcommits",
-    "versionPrefix": "v",
-    "tagTemplate": "${prefix}${version}",
-    "commitMessage": "chore: release ${packageName} v${version}",
-    "sync": true,
+    "sync": false,
     "packages": ["@mycompany/*"],
-    "skip": ["docs", "e2e"],
-    "mainPackage": "primary-package",
-    "packageSpecificTags": false,
-    "strictReachable": false,
-    "cargo": {
-      "enabled": true,
-      "paths": ["crates/"]
-    }
+    "skip": ["@mycompany/docs"],
+    "packageSpecificTags": true
   }
 }
 ```
 
-### Key Options
-
-| Option | Description | Default |
-|--------|-------------|---------|
-| `preset` | Conventional commits preset | `"conventionalcommits"` |
-| `versionPrefix` | Tag version prefix | `"v"` |
-| `tagTemplate` | Git tag template | `"${prefix}${version}"` |
-| `commitMessage` | Commit message template | `"chore: release ${packageName} v${version}"` |
-| `sync` | Version all packages together | `false` |
-| `packages` | Package name patterns to include | all |
-| `skip` | Package name patterns to exclude | `[]` |
-| `mainPackage` | Package to drive version calculation | — |
-| `packageSpecificTags` | Create per-package tags | `false` |
-| `strictReachable` | Only use reachable git tags | `false` |
-| `cargo.enabled` | Update Cargo.toml files | `true` |
-| `cargo.paths` | Directories containing Cargo.toml | auto-detect |
+Every `version.*` key and its default is in the [configuration reference](../../docs/configuration.md#version).
 
 ## Using in CI
 
 A few things to keep in mind when running `releasekit-version` in a pipeline:
 
-- **Always pass `fetch-depth: 0`** on checkout — the tool reads git history to determine the version bump and will produce incorrect results on a shallow clone.
-- **Use `--json`** for reliable downstream parsing. Text output format can change; the JSON schema is stable.
+- **Always pass `fetch-depth: 0`** on checkout — the tool reads git history to determine the version bump, and fails on a shallow clone.
+- **Use `--json` or `--output <file>`** for reliable downstream parsing. Text output format can change; the JSON envelope's `schemaVersion` changes only on a breaking change to its shape.
 - **`NO_COLOR=1`** disables ANSI colour codes in log output. Most CI environments set `CI=true` automatically, which the tool detects and adjusts for.
 
 If you are running the full release pipeline (version + changelog + publish), use `@releasekit/release` instead of invoking `releasekit-version` directly. See the [CI setup guide](../release/docs/ci-setup.md).
@@ -180,14 +151,13 @@ enableJsonOutput(runOptions.dryRun);
 
 // 4. Run the engine
 const engine = new VersionEngine(config, runOptions);
-const packages = await engine.getWorkspacePackages();
-await engine.run(packages);
+await engine.run();
 
 // 5. Retrieve the structured output
 const output: VersionOutput = getJsonData();
 // output.updates   — packages that received a version bump
 // output.changelogs — per-package changelog entries
-// output.tags       — git tags that were (or would be) created
+// output.tags       — git tags for the publish step to create
 ```
 
 ### `VersionRunOptions`
@@ -196,10 +166,10 @@ All fields are optional. These are applied on top of the loaded config without m
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `bump` | `'major' \| 'minor' \| 'patch'` | Force a specific bump type |
+| `bump` | `ReleaseType` | Force a bump: `major`, `minor`, `patch`, `prerelease`, `premajor`, `preminor` or `prepatch` |
 | `prerelease` | `string \| boolean` | Create a prerelease; `true` uses the configured identifier, a string overrides it |
 | `stable` | `boolean` | Graduate prerelease packages to stable; skip already-stable ones (unless `bump` is also set) |
-| `dryRun` | `boolean` | Preview only — no files written, no git operations |
+| `dryRun` | `boolean` | Preview only — no files written |
 | `sync` | `boolean` | Version all packages together at the same version |
 | `targets` | `string[]` | Limit processing to these package name patterns |
 

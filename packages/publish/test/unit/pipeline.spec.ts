@@ -23,12 +23,7 @@ vi.mock('../../src/stages/verify.js', () => ({
 vi.mock('../../src/stages/git-push.js', () => ({
   runGitPushStage: vi.fn().mockResolvedValue(undefined),
   pushPackageTag: vi.fn().mockResolvedValue(undefined),
-  preparePushSetup: vi.fn().mockResolvedValue({
-    pushRemote: 'origin',
-    remote: 'origin',
-    branch: 'main',
-    dryRun: false,
-  }),
+  preparePush: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock('../../src/stages/github-release.js', () => ({
   runGithubReleaseStage: vi.fn().mockResolvedValue(undefined),
@@ -143,50 +138,15 @@ describe('pipeline', () => {
     expect(runVerifyStage).not.toHaveBeenCalled();
   });
 
-  it('should skip git-commit stage but pre-populate output when skipGitCommit is set', async () => {
+  it('should tag through the git-commit stage and push only tags when skipGitCommit is set', async () => {
     const { runGitCommitStage } = await import('../../src/stages/git-commit.js');
     const { runGitPushStage } = await import('../../src/stages/git-push.js');
 
-    const inputWithCommit: VersionOutput = {
-      dryRun: false,
-      updates: [],
-      changelogs: [],
-      commitMessage: 'chore: release v1.0.0',
-      tags: ['v1.0.0', 'pkg-a@v1.0.0'],
-    };
+    const result = await runPipeline(minimalInput, getDefaultConfig(), { ...defaultOptions, skipGitCommit: true });
 
-    const result = await runPipeline(inputWithCommit, getDefaultConfig(), {
-      ...defaultOptions,
-      skipGitCommit: true,
-    });
-
-    expect(runGitCommitStage).not.toHaveBeenCalled();
+    expect(runGitCommitStage).toHaveBeenCalledOnce();
     expect(runGitPushStage).toHaveBeenCalled();
-    // `committed` stays false: the caller already landed the commit on the remote (the standing-PR
-    // merge), so this runner has no local commit to push. The push stage pushes only the tags;
-    // marking `committed` would make it push the branch and race a concurrent push to it.
     expect(result.git.committed).toBe(false);
-    expect(result.git.tags).toEqual(['v1.0.0', 'pkg-a@v1.0.0']);
-  });
-
-  it('should merge baselineTags into pre-populated git.tags when skipGitCommit is set', async () => {
-    // Both consumer tags and baseline tags need to be pushed, but only consumer tags get a
-    // GitHub Release (the github-release stage reads input.tags directly).
-    const inputWithBaseline: VersionOutput = {
-      dryRun: false,
-      updates: [],
-      changelogs: [],
-      commitMessage: 'chore: release v1.0.0',
-      tags: ['v1.0.0'],
-      baselineTags: ['release/v1.0.0'],
-    };
-
-    const result = await runPipeline(inputWithBaseline, getDefaultConfig(), {
-      ...defaultOptions,
-      skipGitCommit: true,
-    });
-
-    expect(result.git.tags).toEqual(['v1.0.0', 'release/v1.0.0']);
   });
 
   it('should skip github release when --skip-github-release', async () => {
@@ -327,7 +287,7 @@ describe('pipeline', () => {
       tags: ['pkg-a@v1.1.0', 'pkg-b@v2.0.0'],
     };
 
-    it('should call pushPackageTag once per update instead of runGitPushStage', async () => {
+    it('should push each package tag as it publishes, then the remaining tags once all succeed', async () => {
       const { runGitPushStage, pushPackageTag } = await import('../../src/stages/git-push.js');
       const { runNpmPublishStage } = await import('../../src/stages/npm-publish.js');
 
@@ -349,7 +309,24 @@ describe('pipeline', () => {
       const calls = vi.mocked(pushPackageTag).mock.calls;
       expect(calls[0]?.[0]).toBe('pkg-a@v1.1.0');
       expect(calls[1]?.[0]).toBe('pkg-b@v2.0.0');
-      expect(runGitPushStage).not.toHaveBeenCalled();
+      expect(runGitPushStage).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(runGitPushStage).mock.invocationCallOrder[0]).toBeGreaterThan(
+        vi.mocked(pushPackageTag).mock.invocationCallOrder[1] ?? Number.POSITIVE_INFINITY,
+      );
+    });
+
+    it('should still push and create GitHub releases when registry publishing is skipped', async () => {
+      const { runGitPushStage, pushPackageTag } = await import('../../src/stages/git-push.js');
+      const { runGithubReleaseStage } = await import('../../src/stages/github-release.js');
+      vi.mocked(runGitPushStage).mockImplementation(async (ctx) => {
+        ctx.output.git.pushed = true;
+      });
+
+      await runPipeline(perPackageInput, getDefaultConfig(), { ...defaultOptions, skipPublish: true });
+
+      expect(pushPackageTag).not.toHaveBeenCalled();
+      expect(runGitPushStage).toHaveBeenCalledTimes(1);
+      expect(runGithubReleaseStage).toHaveBeenCalledTimes(1);
     });
 
     it('should call npm-publish once per update with only that update in ctx.input', async () => {
@@ -381,7 +358,7 @@ describe('pipeline', () => {
       const mixedInput: VersionOutput = {
         ...perPackageInput,
         updates: [
-          { packageName: 'root', newVersion: '1.1.0', filePath: 'package.json' }, // no tag (root pkg in sync+pkgSpecificTags)
+          { packageName: 'root', newVersion: '1.1.0', filePath: 'package.json' }, // no tag (root pkg in sync & pkgSpecificTags)
           { packageName: 'pkg-a', newVersion: '1.1.0', filePath: 'packages/a/package.json', tag: 'pkg-a@v1.1.0' },
         ],
       };
@@ -406,7 +383,7 @@ describe('pipeline', () => {
     });
 
     it('should stop at the failing package and leave subsequent tags unpushed', async () => {
-      const { pushPackageTag } = await import('../../src/stages/git-push.js');
+      const { pushPackageTag, runGitPushStage } = await import('../../src/stages/git-push.js');
       const { runNpmPublishStage } = await import('../../src/stages/npm-publish.js');
 
       let callCount = 0;
@@ -428,10 +405,10 @@ describe('pipeline', () => {
 
       await expect(runPipeline(perPackageInput, getDefaultConfig(), defaultOptions)).rejects.toThrow();
 
-      // Only pkg-a's tag should have been pushed
       expect(pushPackageTag).toHaveBeenCalledTimes(1);
       const callsB = vi.mocked(pushPackageTag).mock.calls;
       expect(callsB[0]?.[0]).toBe('pkg-a@v1.1.0');
+      expect(runGitPushStage).not.toHaveBeenCalled();
     });
 
     it('should use batch mode when no updates have a tag (sync mode with shared tag)', async () => {

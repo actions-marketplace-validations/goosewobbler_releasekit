@@ -3,10 +3,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PRContext } from '../../src/core/types.js';
 import { fetchPullRequestContext, parseIssueNumbers, resolveGitHubToken } from '../../src/llm/context/prFetcher.js';
 
-// ---------------------------------------------------------------------------
-// parseIssueNumbers
-// ---------------------------------------------------------------------------
-
 describe('parseIssueNumbers()', () => {
   it('should parse #-prefixed strings to numbers', () => {
     expect(parseIssueNumbers(['#123', '#456'])).toEqual([123, 456]);
@@ -24,10 +20,6 @@ describe('parseIssueNumbers()', () => {
     expect(parseIssueNumbers([])).toEqual([]);
   });
 });
-
-// ---------------------------------------------------------------------------
-// resolveGitHubToken
-// ---------------------------------------------------------------------------
 
 describe('resolveGitHubToken()', () => {
   afterEach(() => vi.unstubAllEnvs());
@@ -51,13 +43,19 @@ describe('resolveGitHubToken()', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// fetchPullRequestContext
-// ---------------------------------------------------------------------------
-
-/** A forge whose `getIssue` returns a PR with the given title/body. */
 function forgeWithIssue(number: number, title: string, body: string) {
-  return createFakeForge({ issues: { [number]: { title, body, labels: [], isPullRequest: true } } });
+  return createFakeForge({
+    issues: {
+      [number]: {
+        title,
+        body,
+        labels: [],
+        isPullRequest: true,
+        author: { login: 'alice', type: 'User' },
+        authorAssociation: 'CONTRIBUTOR',
+      },
+    },
+  });
 }
 
 describe('fetchPullRequestContext()', () => {
@@ -68,7 +66,13 @@ describe('fetchPullRequestContext()', () => {
     await fetchPullRequestContext('owner', 'repo', [42], 'token', cache, forge);
 
     expect(cache.has(42)).toBe(true);
-    expect(cache.get(42)).toMatchObject({ number: 42, title: 'Add feature', body: 'PR body content' });
+    expect(cache.get(42)).toMatchObject({
+      number: 42,
+      title: 'Add feature',
+      body: 'PR body content',
+      author: { login: 'alice', type: 'User' },
+      authorAssociation: 'CONTRIBUTOR',
+    });
   });
 
   it('should skip numbers already in cache', async () => {
@@ -157,7 +161,7 @@ describe('fetchPullRequestContext()', () => {
 
     await fetchPullRequestContext('owner', 'repo', [1], 'token', cache, forge);
 
-    expect(cache.get(1)!.body.length).toBeLessThanOrEqual(2100);
+    expect(cache.get(1)?.body.length).toBeLessThanOrEqual(2100);
   });
 
   it('should cache plain issues (non-PR) as null to prevent re-fetching', async () => {

@@ -46,49 +46,27 @@ function createContext(overrides?: Partial<PipelineContext>): PipelineContext {
   };
 }
 
+/** Each call's notes file content, read while the call runs: the stage removes the file afterwards. */
+const notesFiles = new Map<string[], string>();
+
 describe('github-release stage', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
+    notesFiles.clear();
     const { execCommand, execCommandSafe } = await import('../../../src/utils/exec.js');
-    vi.mocked(execCommand).mockResolvedValue({
-      stdout: 'https://github.com/owner/repo/releases/tag/v1.0.0',
-      stderr: '',
-      exitCode: 0,
+    const { readFileSync } = await vi.importActual<typeof import('node:fs')>('node:fs');
+    vi.mocked(execCommand).mockImplementation(async (_command, args) => {
+      const notesIndex = args.indexOf('--notes-file');
+      if (notesIndex !== -1) {
+        notesFiles.set(args, readFileSync(args[notesIndex + 1] as string, 'utf-8'));
+      }
+      return { stdout: 'https://github.com/owner/repo/releases/tag/v1.0.0', stderr: '', exitCode: 0 };
     });
     // Default: release does not exist (gh release view returns non-zero)
     vi.mocked(execCommandSafe).mockResolvedValue({ stdout: '', stderr: 'not found', exitCode: 1 });
-    // Default: no RELEASE_NOTES.md on disk
     vi.mocked(fs.readFileSync).mockImplementation(() => {
       throw new Error('ENOENT');
     });
-  });
-
-  it('should not create a Release for baseline tags even when they appear in output.git.tags', async () => {
-    // Baseline tags (e.g. release/v1.0.0) get pushed alongside consumer tags but are an
-    // internal source-branch marker, not a consumer-facing release. The stage should read
-    // input.tags directly and ignore the merged set in output.git.tags.
-    const { execCommand } = await import('../../../src/utils/exec.js');
-    const ctx = createContext({
-      input: { dryRun: false, updates: [], changelogs: [], tags: ['v1.0.0'], baselineTags: ['release/v1.0.0'] },
-      output: {
-        dryRun: false,
-        // Both tags landed in output.git.tags via the pipeline's pre-populate path.
-        git: { committed: true, tags: ['v1.0.0', 'release/v1.0.0'], pushed: true },
-        npm: [],
-        cargo: [],
-        verification: [],
-        githubReleases: [],
-        publishSucceeded: true,
-      },
-    });
-
-    await runGithubReleaseStage(ctx);
-
-    // Exactly one Release call — the consumer tag.
-    expect(execCommand).toHaveBeenCalledTimes(1);
-    const args = vi.mocked(execCommand).mock.calls[0]?.[1] as string[];
-    expect(args).toEqual(expect.arrayContaining(['release', 'create', 'v1.0.0']));
-    expect(args).not.toEqual(expect.arrayContaining(['release/v1.0.0']));
   });
 
   it('should fall back to --generate-notes when notes is auto and no files/changelogs exist', async () => {
@@ -127,88 +105,8 @@ describe('github-release stage', () => {
     await runGithubReleaseStage(ctx);
 
     const args = vi.mocked(execCommand).mock.calls[0]?.[1] as string[];
-    expect(args).toContain('--notes');
-    expect(args).toContain('## 1.0.0\n\n- Enhanced notes from pipeline');
+    expect(notesFiles.get(args)).toBe('## 1.0.0\n\n- Enhanced notes from pipeline');
     expect(args).not.toContain('--generate-notes');
-  });
-
-  it('should fall back to --generate-notes (not changelog) when release notes configured but not found for tag', async () => {
-    const { execCommand } = await import('../../../src/utils/exec.js');
-
-    const ctx = createContext({
-      input: {
-        dryRun: false,
-        updates: [],
-        changelogs: [
-          {
-            packageName: 'pkg-a',
-            version: '1.0.0',
-            previousVersion: '0.9.0',
-            revisionRange: 'v0.9.0..HEAD',
-            repoUrl: null,
-            entries: [{ type: 'fix', description: 'fix a bug' }],
-          },
-        ],
-        tags: ['pkg-a@v1.0.0'],
-      },
-      output: {
-        dryRun: false,
-        git: { committed: true, tags: ['pkg-a@v1.0.0'], pushed: true },
-        npm: [],
-        cargo: [],
-        verification: [],
-        githubReleases: [],
-      },
-      // Release notes exist but for a different package — no match for this tag
-      releaseNotes: { 'other-pkg': 'Notes for a different package' },
-    });
-
-    await runGithubReleaseStage(ctx);
-
-    const args = vi.mocked(execCommand).mock.calls[0]?.[1] as string[];
-    // Should NOT fall through to changelog when release notes are configured
-    expect(args).not.toContain('fix a bug');
-    expect(args).toContain('--generate-notes');
-  });
-
-  it('should use --generate-notes when notes is auto and no release notes are configured', async () => {
-    const { execCommand } = await import('../../../src/utils/exec.js');
-
-    const ctx = createContext({
-      input: {
-        dryRun: false,
-        updates: [],
-        changelogs: [
-          {
-            packageName: 'pkg-a',
-            version: '1.0.0',
-            previousVersion: '0.9.0',
-            revisionRange: 'v0.9.0..HEAD',
-            repoUrl: null,
-            entries: [
-              { type: 'feat', description: 'add new feature', scope: 'core' },
-              { type: 'fix', description: 'fix a bug' },
-            ],
-          },
-        ],
-        tags: ['pkg-a@v1.0.0'],
-      },
-      output: {
-        dryRun: false,
-        git: { committed: true, tags: ['pkg-a@v1.0.0'], pushed: true },
-        npm: [],
-        cargo: [],
-        verification: [],
-        githubReleases: [],
-      },
-      // No releaseNotes — should fall back to GitHub auto-notes, not changelog
-    });
-
-    await runGithubReleaseStage(ctx);
-
-    const args = vi.mocked(execCommand).mock.calls[0]?.[1] as string[];
-    expect(args).toContain('--generate-notes');
-    expect(args).not.toContain('--notes');
   });
 
   it('should not false-match notes when package name is a prefix of another', async () => {
@@ -230,7 +128,6 @@ describe('github-release stage', () => {
     await runGithubReleaseStage(ctx);
 
     const args = vi.mocked(execCommand).mock.calls[0]?.[1] as string[];
-    // Should NOT use @scope/pkg notes for @scope/pkg-extra tag
     expect(args).not.toContain('Wrong package notes');
     expect(args).toContain('--generate-notes');
   });
@@ -267,9 +164,52 @@ describe('github-release stage', () => {
     await runGithubReleaseStage(ctx);
 
     const args = vi.mocked(execCommand).mock.calls[0]?.[1] as string[];
-    // Should NOT match pkg-a changelog for pkg-ab tag
     expect(args).toContain('--generate-notes');
-    expect(args).not.toContain('--notes');
+    expect(args).not.toContain('--notes-file');
+  });
+
+  it('should lead a changelog body with Breaking and end it with dependency bumps', async () => {
+    const { execCommand } = await import('../../../src/utils/exec.js');
+    const config = getDefaultConfig();
+    config.githubRelease.body = 'changelog';
+
+    const ctx = createContext({
+      config,
+      input: {
+        dryRun: false,
+        updates: [],
+        changelogs: [
+          {
+            packageName: 'pkg-a',
+            version: '1.0.0',
+            previousVersion: '0.9.0',
+            revisionRange: 'v0.9.0..HEAD',
+            repoUrl: null,
+            entries: [
+              { type: 'changed', description: 'Bump lodash', scope: 'deps' },
+              { type: 'fixed', description: 'Patch serializer' },
+              { type: 'fixed', description: 'Reject the old preset', scope: 'config', breaking: true },
+            ],
+          },
+        ],
+        tags: ['pkg-a@v1.0.0'],
+      },
+      output: {
+        dryRun: false,
+        git: { committed: true, tags: ['pkg-a@v1.0.0'], pushed: true },
+        npm: [],
+        cargo: [],
+        verification: [],
+        githubReleases: [],
+      },
+    });
+
+    await runGithubReleaseStage(ctx);
+
+    const args = vi.mocked(execCommand).mock.calls[0]?.[1] as string[];
+    expect(notesFiles.get(args)).toBe(
+      '### Breaking\n\n- **config**: Reject the old preset\n\n### Fixed\n\n- Patch serializer\n\n### Dependencies & version bumps\n\n- **deps**: Bump lodash',
+    );
   });
 
   it('should match sanitized tag format (scope-pkg-vX.Y.Z) to scoped package name', async () => {
@@ -304,11 +244,87 @@ describe('github-release stage', () => {
     await runGithubReleaseStage(ctx);
 
     const args = vi.mocked(execCommand).mock.calls[0]?.[1] as string[];
-    // Title should use original package name, not sanitized tag prefix
     expect(args).toContain('--title');
     expect(args[args.indexOf('--title') + 1]).toBe('@releasekit/version: v0.4.1');
-    // No release notes configured — should fall back to GitHub auto-generated notes
-    expect(args).toContain('--generate-notes');
+  });
+
+  it("should title a release by its package when the tag drops the package's scope", async () => {
+    const { execCommand } = await import('../../../src/utils/exec.js');
+
+    const ctx = createContext({
+      input: {
+        dryRun: false,
+        updates: [{ packageName: '@scope/pkg', newVersion: '1.2.4', filePath: '/pkg/package.json', tag: 'pkg-v1.2.4' }],
+        changelogs: [],
+        tags: ['pkg-v1.2.4'],
+      },
+      output: {
+        dryRun: false,
+        git: { committed: true, tags: ['pkg-v1.2.4'], pushed: true },
+        npm: [],
+        cargo: [],
+        verification: [],
+        githubReleases: [],
+      },
+    });
+
+    await runGithubReleaseStage(ctx);
+
+    const args = vi.mocked(execCommand).mock.calls[0]?.[1] as string[];
+    expect(args[args.indexOf('--title') + 1]).toBe('@scope/pkg: v1.2.4');
+  });
+
+  it("should title and fill a release by its package when no update carries a tag that drops the package's scope", async () => {
+    const { execCommand } = await import('../../../src/utils/exec.js');
+
+    const ctx = createContext({
+      input: {
+        dryRun: false,
+        updates: [{ packageName: '@scope/pkg', newVersion: '1.2.4', filePath: '/package.json' }],
+        changelogs: [],
+        tags: ['pkg-v1.2.4'],
+      },
+      output: {
+        dryRun: false,
+        git: { committed: true, tags: ['pkg-v1.2.4'], pushed: true },
+        npm: [],
+        cargo: [],
+        verification: [],
+        githubReleases: [],
+      },
+      releaseNotes: { '@scope/pkg': 'Notes for pkg', '@scope/other': 'Notes for other' },
+    });
+    ctx.config.tagTemplate = `\${unscopedPackageName}-v\${version}`;
+
+    await runGithubReleaseStage(ctx);
+
+    const args = vi.mocked(execCommand).mock.calls[0]?.[1] as string[];
+    expect(args[args.indexOf('--title') + 1]).toBe('@scope/pkg: v1.2.4');
+    expect(notesFiles.get(args)).toBe('Notes for pkg');
+  });
+
+  it("should prefer a package's full name over another's unscoped name when both match a tag", async () => {
+    const { execCommand } = await import('../../../src/utils/exec.js');
+
+    const ctx = createContext({
+      input: { dryRun: false, updates: [], changelogs: [], tags: ['pkg@1.0.0'] },
+      output: {
+        dryRun: false,
+        git: { committed: true, tags: ['pkg@1.0.0'], pushed: true },
+        npm: [],
+        cargo: [],
+        verification: [],
+        githubReleases: [],
+      },
+      releaseNotes: { '@scope/pkg': 'Notes for the npm package', pkg: 'Notes for the crate' },
+    });
+    ctx.config.tagTemplate = `\${unscopedPackageName}@\${version}`;
+
+    await runGithubReleaseStage(ctx);
+
+    const args = vi.mocked(execCommand).mock.calls[0]?.[1] as string[];
+    expect(args[args.indexOf('--title') + 1]).toBe('pkg: 1.0.0');
+    expect(notesFiles.get(args)).toBe('Notes for the crate');
   });
 
   it('should match sanitized tag to release notes keyed by scoped package name', async () => {
@@ -330,17 +346,14 @@ describe('github-release stage', () => {
     await runGithubReleaseStage(ctx);
 
     const args = vi.mocked(execCommand).mock.calls[0]?.[1] as string[];
-    expect(args).toContain('--notes');
-    expect(args[args.indexOf('--notes') + 1]).toBe('LLM-enhanced release notes');
+    expect(notesFiles.get(args)).toBe('LLM-enhanced release notes');
     expect(args).not.toContain('--generate-notes');
     // Title should be resolved via the releaseNotes keys even though changelogs is empty
     expect(args[args.indexOf('--title') + 1]).toBe('@releasekit/version: v0.4.1');
   });
 
   it('should match a sanitized "name@vX.Y.Z" tag to release notes keyed by scoped package name', async () => {
-    // Regression: tagTemplate "${packageName}@v${version}" sanitizes a scoped name into
-    // the tag (e.g. wdio-tauri-plugin@v1.1.0). Previously neither the raw-"@" nor the sanitized-"-"
-    // branch matched it, so notes silently fell back to GitHub auto-generated notes.
+    // tagTemplate "${packageName}@v${version}" sanitizes a scoped name into the tag.
     const { execCommand } = await import('../../../src/utils/exec.js');
 
     const ctx = createContext({
@@ -359,10 +372,8 @@ describe('github-release stage', () => {
     await runGithubReleaseStage(ctx);
 
     const args = vi.mocked(execCommand).mock.calls[0]?.[1] as string[];
-    expect(args).toContain('--notes');
-    expect(args[args.indexOf('--notes') + 1]).toBe('LLM-enhanced release notes');
+    expect(notesFiles.get(args)).toBe('LLM-enhanced release notes');
     expect(args).not.toContain('--generate-notes');
-    // Title resolves via the original (unsanitized) scoped name
     expect(args[args.indexOf('--title') + 1]).toBe('@wdio/tauri-plugin: v1.1.0');
   });
 
@@ -376,7 +387,7 @@ describe('github-release stage', () => {
 
     const args = vi.mocked(execCommand).mock.calls[0]?.[1] as string[];
     expect(args).toContain('--generate-notes');
-    expect(args).not.toContain('--notes');
+    expect(args).not.toContain('--notes-file');
   });
 
   it('should pass no notes flags when body is none', async () => {
@@ -389,7 +400,7 @@ describe('github-release stage', () => {
 
     const args = vi.mocked(execCommand).mock.calls[0]?.[1] as string[];
     expect(args).not.toContain('--generate-notes');
-    expect(args).not.toContain('--notes');
+    expect(args).not.toContain('--notes-file');
   });
 
   it('should create per-package releases by default', async () => {
@@ -684,6 +695,58 @@ describe('github-release stage', () => {
       const args = vi.mocked(execCommand).mock.calls[0]?.[1] as string[];
       expect(args).toEqual(expect.arrayContaining(['release', 'create', 'pkg-public@v1.0.0']));
     });
+
+    function ownerlessRelease(tag: string, tagTemplate: string, skipPackages: string[]): PipelineContext {
+      const config = getDefaultConfig();
+      config.githubRelease.skipPackages = skipPackages;
+      config.tagTemplate = tagTemplate;
+      return createContext({
+        config,
+        input: {
+          dryRun: false,
+          updates: [{ packageName: '@scope/pkg', newVersion: '1.2.4', filePath: '/package.json' }],
+          changelogs: [],
+          tags: [tag],
+        },
+        output: {
+          dryRun: false,
+          git: { committed: true, tags: [tag], pushed: true },
+          npm: [],
+          cargo: [],
+          verification: [],
+          githubReleases: [],
+        },
+      });
+    }
+
+    it.each([
+      ['pkg-v1.2.4', `\${unscopedPackageName}-v\${version}`, '@scope/pkg'],
+      ['pkg@1.2.4', `\${unscopedPackageName}@\${version}`, '@scope/pkg'],
+      ['@scope/pkg-v1.2.4', `\${fullPackageName}-v\${version}`, '@scope/pkg'],
+      ['pkg-v1.2.4', `\${unscopedPackageName}-v\${version}`, 'scope-pkg'],
+      ['@scope/pkg@1.2.4', `\${fullPackageName}@\${version}`, 'scope-pkg'],
+    ])(
+      'should skip the tag %s from %s, which no update carries, when %s is listed',
+      async (tag, tagTemplate, listed) => {
+        const { execCommand } = await import('../../../src/utils/exec.js');
+        const ctx = ownerlessRelease(tag, tagTemplate, [listed]);
+
+        await runGithubReleaseStage(ctx);
+
+        expect(execCommand).not.toHaveBeenCalled();
+        expect(ctx.output.githubReleases).toHaveLength(0);
+      },
+    );
+
+    it("should not skip a tag that only starts with a listed package's unscoped name when tagTemplate doesn't use it", async () => {
+      const { execCommand } = await import('../../../src/utils/exec.js');
+      const ctx = ownerlessRelease('pkg-v1.2.4', `pkg-v\${version}`, ['@scope/pkg']);
+
+      await runGithubReleaseStage(ctx);
+
+      expect(execCommand).toHaveBeenCalledTimes(1);
+      expect(ctx.output.githubReleases[0]?.success).toBe(true);
+    });
   });
 
   describe('GitHub release pre-existence check', () => {
@@ -696,7 +759,6 @@ describe('github-release stage', () => {
 
       await runGithubReleaseStage(ctx);
 
-      // Should not call gh release create
       expect(execCommand).not.toHaveBeenCalled();
       expect(ctx.output.githubReleases).toHaveLength(1);
       expect(ctx.output.githubReleases[0]?.success).toBe(true);
@@ -706,7 +768,6 @@ describe('github-release stage', () => {
       const { execCommand, execCommandSafe } = await import('../../../src/utils/exec.js');
       const ctx = createContext();
 
-      // gh release view returns non-zero (release does not exist)
       vi.mocked(execCommandSafe).mockResolvedValue({ stdout: '', stderr: 'release not found', exitCode: 1 });
 
       await runGithubReleaseStage(ctx);

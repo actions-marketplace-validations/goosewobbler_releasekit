@@ -1,23 +1,29 @@
 import { createFakeGit, type Git } from '@releasekit/git';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  commitTouchesAnyPackage,
   extractAllChangelogEntriesWithHash,
   extractChangelogEntriesFromCommits,
-  extractChangelogEntriesWithHash,
   extractRepoLevelChangelogEntries,
+  recordCommits,
+  uncountedMerges,
 } from '../../../src/changelog/commitParser.js';
 
-// Mock logging only; git log / diff-tree are driven through an injected FakeGit.
 vi.mock('../../../src/utils/logging.js', () => ({
   log: vi.fn(),
 }));
 
 const RANGE = 'v1.0.0..v1.1.0';
+const PRESET = 'conventionalcommits';
 
-/** A FakeGit returning `output` for any `git log` (catch-all range), optionally with diff-tree names. */
-const gitWithLog = (output: string, diffNames?: Record<string, string[]>): Git =>
-  createFakeGit({ commits: { '*': output }, diffNames });
+const DELIMITER = '---COMMIT_DELIMITER---';
+/** A fake `git log` listing `messages` (delimiter-joined) under made-up hashes. */
+const gitWithLog = (messages: string): Git => {
+  const output = messages
+    .split(DELIMITER)
+    .map((m, i) => `${i}|||${m}`)
+    .join(DELIMITER);
+  return createFakeGit({ commits: { '*': output } });
+};
 
 describe('Commit Parser', () => {
   beforeEach(() => {
@@ -39,9 +45,9 @@ describe('Commit Parser', () => {
       'revert: revert previous commit',
     ].join('---COMMIT_DELIMITER---');
 
-    const entries = await extractChangelogEntriesFromCommits('/test', RANGE, gitWithLog(mockGitOutput));
+    const entries = await extractChangelogEntriesFromCommits('/test', RANGE, PRESET, ['.'], gitWithLog(mockGitOutput));
 
-    expect(entries).toHaveLength(11); // every conventional type is surfaced, including 'test'
+    expect(entries).toHaveLength(11);
 
     expect(entries.find((e) => e.description === 'add new feature')).toEqual(
       expect.objectContaining({ type: 'added', scope: 'core' }),
@@ -52,7 +58,7 @@ describe('Commit Parser', () => {
     expect(entries.find((e) => e.description === 'update README')).toEqual(
       expect.objectContaining({ type: 'changed', scope: undefined }),
     );
-    // `test:` is categorized as Changed, not dropped.
+    // `test:` maps to Changed rather than being dropped.
     expect(entries.find((e) => e.description === 'add new tests')).toEqual(
       expect.objectContaining({ type: 'changed', scope: undefined }),
     );
@@ -67,11 +73,11 @@ describe('Commit Parser', () => {
       'fix(api): another fix\n\nBREAKING CHANGE: This breaks the API',
     ].join('---COMMIT_DELIMITER---');
 
-    const entries = await extractChangelogEntriesFromCommits('/test', RANGE, gitWithLog(mockGitOutput));
+    const entries = await extractChangelogEntriesFromCommits('/test', RANGE, PRESET, ['.'], gitWithLog(mockGitOutput));
 
     expect(entries).toHaveLength(2);
-    expect(entries[0].description).toContain('**BREAKING**');
-    expect(entries[1].description).toContain('**BREAKING**');
+    expect(entries[0]).toMatchObject({ description: 'breaking change', breaking: true });
+    expect(entries[1]).toMatchObject({ description: 'another fix', breaking: true });
   });
 
   it('should extract issue IDs from commit messages', async () => {
@@ -80,7 +86,7 @@ describe('Commit Parser', () => {
       'feat(ui): add feature\n\nCloses #456\nResolves #789',
     ].join('---COMMIT_DELIMITER---');
 
-    const entries = await extractChangelogEntriesFromCommits('/test', RANGE, gitWithLog(mockGitOutput));
+    const entries = await extractChangelogEntriesFromCommits('/test', RANGE, PRESET, ['.'], gitWithLog(mockGitOutput));
 
     expect(entries).toHaveLength(2);
     expect(entries.find((e) => e.description === 'fix bug')?.issueIds).toContain('#123');
@@ -90,15 +96,34 @@ describe('Commit Parser', () => {
     expect(featureEntry?.issueIds).toContain('#789');
   });
 
+  it('should take only whole closing keywords, with an optional colon, as closed issues', async () => {
+    const mockGitOutput = [
+      'fix(api): patch serializer (#503)\n\nuse the prefix #12 style\nhotfix #3 follow-up\n\nCloses: #500\nFixed #499\nresolved #498\nclosed #497',
+    ].join('---COMMIT_DELIMITER---');
+
+    const entries = await extractChangelogEntriesFromCommits('/test', RANGE, PRESET, ['.'], gitWithLog(mockGitOutput));
+
+    expect(entries[0].issueIds).toEqual(['#503', '#500', '#499', '#498', '#497']);
+  });
+
+  it('should ignore closing keywords inside inline code and fenced blocks', async () => {
+    const mockGitOutput = [
+      'fix(notes): respect refs (#995)\n\nThe body still had `(PR #5 · closes #3)`.\n\n```\nfixes #4\n```\n\n```npm i x```\nCloses #992',
+    ].join('---COMMIT_DELIMITER---');
+
+    const entries = await extractChangelogEntriesFromCommits('/test', RANGE, PRESET, ['.'], gitWithLog(mockGitOutput));
+
+    expect(entries[0].issueIds).toEqual(['#995', '#992']);
+  });
+
   it('should treat a trailing (#N) on the subject as the PR and strip it from the description', async () => {
     const mockGitOutput = ['feat(release): hierarchical selection (#471)'].join('---COMMIT_DELIMITER---');
 
-    const entries = await extractChangelogEntriesFromCommits('/test', RANGE, gitWithLog(mockGitOutput));
+    const entries = await extractChangelogEntriesFromCommits('/test', RANGE, PRESET, ['.'], gitWithLog(mockGitOutput));
 
     expect(entries).toHaveLength(1);
     expect(entries[0].description).toBe('hierarchical selection');
     expect(entries[0].prNumber).toBe('#471');
-    // The PR number is also kept in the full flat issueIds list.
     expect(entries[0].issueIds).toEqual(['#471']);
   });
 
@@ -107,19 +132,19 @@ describe('Commit Parser', () => {
       '---COMMIT_DELIMITER---',
     );
 
-    const entries = await extractChangelogEntriesFromCommits('/test', RANGE, gitWithLog(mockGitOutput));
+    const entries = await extractChangelogEntriesFromCommits('/test', RANGE, PRESET, ['.'], gitWithLog(mockGitOutput));
 
     expect(entries).toHaveLength(1);
     expect(entries[0].description).toBe('patch serializer');
     expect(entries[0].prNumber).toBe('#503');
-    // PR first, then the closed issues in body order — the full flat list.
+    // PR first, then closed issues in body order.
     expect(entries[0].issueIds).toEqual(['#503', '#500', '#499']);
   });
 
   it('should leave prNumber undefined when the subject has no trailing (#N)', async () => {
     const mockGitOutput = ['fix(api): fix bug\n\nFixes #123'].join('---COMMIT_DELIMITER---');
 
-    const entries = await extractChangelogEntriesFromCommits('/test', RANGE, gitWithLog(mockGitOutput));
+    const entries = await extractChangelogEntriesFromCommits('/test', RANGE, PRESET, ['.'], gitWithLog(mockGitOutput));
 
     expect(entries).toHaveLength(1);
     expect(entries[0].prNumber).toBeUndefined();
@@ -131,7 +156,7 @@ describe('Commit Parser', () => {
       '---COMMIT_DELIMITER---',
     );
 
-    const entries = await extractChangelogEntriesFromCommits('/test', RANGE, gitWithLog(mockGitOutput));
+    const entries = await extractChangelogEntriesFromCommits('/test', RANGE, PRESET, ['.'], gitWithLog(mockGitOutput));
 
     expect(entries).toHaveLength(2);
     expect(entries[0].type).toBe('changed');
@@ -149,7 +174,7 @@ describe('Commit Parser', () => {
       'update version handling in the parser',
     ].join('---COMMIT_DELIMITER---');
 
-    const entries = await extractChangelogEntriesFromCommits('/test', RANGE, gitWithLog(mockGitOutput));
+    const entries = await extractChangelogEntriesFromCommits('/test', RANGE, PRESET, ['.'], gitWithLog(mockGitOutput));
 
     // The three version-sync subjects never become entries; the real change and the false-positive
     // guard ("update version handling …") both survive.
@@ -162,35 +187,9 @@ describe('Commit Parser', () => {
       throw new Error('Git command failed');
     };
 
-    const entries = await extractChangelogEntriesFromCommits('/test', RANGE, git);
+    const entries = await extractChangelogEntriesFromCommits('/test', RANGE, PRESET, ['.'], git);
 
     expect(entries).toEqual([]);
-  });
-
-  describe('extractChangelogEntriesWithHash', () => {
-    it('should extract changelog entries with commit hashes', async () => {
-      const mockGitOutput = ['abc123|||feat(core): add new feature', 'def456|||fix(ui): resolve layout issue'].join(
-        '---COMMIT_DELIMITER---',
-      );
-
-      const entries = await extractChangelogEntriesWithHash('/test', RANGE, gitWithLog(mockGitOutput));
-
-      expect(entries).toHaveLength(2);
-      expect(entries[0].hash).toBe('abc123');
-      expect(entries[0].entry.description).toBe('add new feature');
-      expect(entries[1].hash).toBe('def456');
-      expect(entries[1].entry.description).toBe('resolve layout issue');
-    });
-
-    it('should filter commits to the package path', async () => {
-      // The seam's log() appends `-- <paths>` when paths are given; assert the seam received `['.']`.
-      const git = createFakeGit({ commits: { '*': 'abc123|||feat(core): add new feature' } });
-      const logSpy = vi.spyOn(git, 'log');
-
-      await extractChangelogEntriesWithHash('/test', RANGE, git);
-
-      expect(logSpy).toHaveBeenCalledWith(expect.objectContaining({ paths: ['.'], extraArgs: ['--no-merges'] }));
-    });
   });
 
   describe('extractAllChangelogEntriesWithHash', () => {
@@ -200,7 +199,12 @@ describe('Commit Parser', () => {
         'def456|||chore(deps): bump actions/upload-artifact from 4 to 7',
       ].join('---COMMIT_DELIMITER---');
 
-      const entries = await extractAllChangelogEntriesWithHash('/test', RANGE, gitWithLog(mockGitOutput));
+      const entries = await extractAllChangelogEntriesWithHash(
+        '/test',
+        RANGE,
+        PRESET,
+        createFakeGit({ commits: { '*': mockGitOutput } }),
+      );
 
       expect(entries).toHaveLength(2);
       expect(entries[0].hash).toBe('abc123');
@@ -212,159 +216,99 @@ describe('Commit Parser', () => {
       const git = createFakeGit({ commits: { '*': 'abc123|||feat(core): add new feature' } });
       const logSpy = vi.spyOn(git, 'log');
 
-      await extractAllChangelogEntriesWithHash('/test', RANGE, git);
+      await extractAllChangelogEntriesWithHash('/test', RANGE, PRESET, git);
 
-      // No `paths` → no `-- .` path filter on the underlying git log.
       const opts = logSpy.mock.calls[0]?.[0];
       expect(opts?.paths).toBeUndefined();
       expect(opts?.extraArgs).toEqual(['--no-merges']);
     });
   });
+});
 
-  describe('commitTouchesAnyPackage', () => {
-    it('should return true when a commit touches a package directory', async () => {
-      const git = createFakeGit({
-        diffNames: { abc123: ['packages/version/src/index.ts', 'packages/version/package.json'] },
-      });
+const gitWithLogs = (log: (opts: { range: string; paths?: string[]; extraArgs?: string[] }) => string): Git =>
+  ({ log: async (opts: { range: string; paths?: string[]; extraArgs?: string[] }) => log(opts) }) as unknown as Git;
 
-      const result = await commitTouchesAnyPackage('/test', 'abc123', ['packages/version', 'packages/notes'], [], git);
+const commitLog = (...hashed: Array<[string, string]>): string =>
+  hashed.map(([hash, message]) => `${hash}|||${message}${DELIMITER}`).join('');
 
-      expect(result).toBe(true);
+describe('recordCommits', () => {
+  it('should return the hashes of the commits that change the record file', async () => {
+    const git = gitWithLogs(({ paths }) => (paths?.[0] === 'versions.json' ? 'aaa\nbbb\n' : ''));
+
+    expect(await recordCommits('versions.json', '/repo', git)).toEqual(new Set(['aaa', 'bbb']));
+  });
+});
+
+describe('uncountedMerges', () => {
+  const merge = (hash: string, parents: string, subject: string) => `${hash}|||${parents}|||${subject}`;
+
+  it('should report a merge whose subject calls for a bigger bump than the commits it merges', async () => {
+    const git = gitWithLogs(({ range }) => {
+      if (range === RANGE) {
+        return merge('m1', 'p1 p2', 'feat: add thing');
+      }
+      return commitLog(['c1', 'fix: tidy']);
     });
 
-    it('should return false when a commit only touches repo-level files', async () => {
-      const git = createFakeGit({ diffNames: { abc123: ['.github/workflows/ci.yml', 'README.md'] } });
-
-      const result = await commitTouchesAnyPackage('/test', 'abc123', ['packages/version', 'packages/notes'], [], git);
-
-      expect(result).toBe(false);
-    });
-
-    it('should return false when a commit has no changed files', async () => {
-      const git = createFakeGit({ diffNames: { abc123: [] } });
-
-      const result = await commitTouchesAnyPackage('/test', 'abc123', ['packages/version'], [], git);
-
-      expect(result).toBe(false);
-    });
-
-    it('should return false for shared packages when sharedPackageDirs is provided', async () => {
-      const git = createFakeGit({
-        diffNames: { abc123: ['packages/core/src/index.ts', 'packages/core/package.json'] },
-      });
-
-      const result = await commitTouchesAnyPackage(
-        '/test',
-        'abc123',
-        ['packages/version', 'packages/core'],
-        ['packages/core'],
-        git,
-      );
-
-      expect(result).toBe(false);
-    });
-
-    it('should return true for non-shared packages even when other packages are shared', async () => {
-      const git = createFakeGit({ diffNames: { abc123: ['packages/version/src/index.ts'] } });
-
-      const result = await commitTouchesAnyPackage(
-        '/test',
-        'abc123',
-        ['packages/version', 'packages/core'],
-        ['packages/core'],
-        git,
-      );
-
-      expect(result).toBe(true);
-    });
+    expect(await uncountedMerges('/repo', RANGE, PRESET, ['.'], git)).toEqual([
+      { hash: 'm1', subject: 'feat: add thing' },
+    ]);
   });
 
-  describe('extractRepoLevelChangelogEntries', () => {
-    it('should extract only commits that do not touch any package directory', async () => {
-      // log returns two commits; diff-tree names per commit decide repo-level membership.
-      const git = createFakeGit({
-        commits: {
-          '*': 'aaa123|||feat(version): add feature\n---COMMIT_DELIMITER---\nbbb456|||chore(ci): update workflow',
-        },
-        diffNames: {
-          aaa123: ['packages/version/src/feature.ts'], // touches the version package
-          bbb456: ['.github/workflows/ci.yml'], // CI only → repo-level
-        },
-      });
+  it('should ignore a merge whose commits already carry its bump', async () => {
+    const git = gitWithLogs(({ range }) =>
+      range === RANGE ? merge('m1', 'p1 p2', 'fix: patch') : commitLog(['c1', 'fix: tidy']),
+    );
 
-      const entries = await extractRepoLevelChangelogEntries('/test', RANGE, ['packages/version'], [], git);
+    expect(await uncountedMerges('/repo', RANGE, PRESET, ['.'], git)).toEqual([]);
+  });
 
-      expect(entries).toHaveLength(1);
-      expect(entries[0].description).toBe('update workflow');
-    });
+  it('should ignore a merge whose subject calls for no bump', async () => {
+    const git = gitWithLogs(({ range }) =>
+      range === RANGE ? merge('m1', 'p1 p2', 'Merge branch x') : commitLog(['c1', 'fix: tidy']),
+    );
 
-    it('should return an empty array when all commits touch packages', async () => {
-      const git = createFakeGit({
-        commits: {
-          '*': 'abc123|||feat(version): feature\n---COMMIT_DELIMITER---\ndef456|||fix(notes): bugfix',
-        },
-        diffNames: {
-          abc123: ['packages/version/src/index.ts'],
-          def456: ['packages/notes/src/index.ts'],
-        },
-      });
+    expect(await uncountedMerges('/repo', RANGE, PRESET, ['.'], git)).toEqual([]);
+  });
 
-      const entries = await extractRepoLevelChangelogEntries(
-        '/test',
-        RANGE,
-        ['packages/version', 'packages/notes'],
-        [],
-        git,
+  it('should ignore a merge that changes nothing under the paths', async () => {
+    const git = gitWithLogs(({ range }) => (range === RANGE ? merge('m1', 'p1 p2', 'feat: x') : ''));
+
+    expect(await uncountedMerges('/repo', RANGE, PRESET, ['.'], git)).toEqual([]);
+  });
+});
+
+describe('extractRepoLevelChangelogEntries', () => {
+  const git = gitWithLogs(({ paths }) => {
+    if (!paths) {
+      return commitLog(
+        ['aaa111', 'feat: package change'],
+        ['bbb222', 'fix: repo level'],
+        ['ccc333', 'fix: shared change'],
       );
+    }
+    return paths[0] === 'packages/a' ? 'aaa111\n' : 'ccc333\n';
+  });
 
-      expect(entries).toHaveLength(0);
+  it('should return entries from commits outside every package, flagging the shared ones', async () => {
+    const entries = await extractRepoLevelChangelogEntries('/repo', RANGE, PRESET, ['packages/a'], ['shared'], { git });
+
+    expect(entries.map((e) => e.description)).toEqual(['repo level', 'shared change']);
+    expect(entries.map((e) => e.sharedPackage)).toEqual([undefined, true]);
+  });
+
+  it('should skip commits the caller already counted', async () => {
+    const entries = await extractRepoLevelChangelogEntries('/repo', RANGE, PRESET, ['packages/a'], ['shared'], {
+      skip: new Set(['bbb222']),
+      git,
     });
 
-    it('should include a commit when it touches shared directories', async () => {
-      const git = createFakeGit({
-        commits: { '*': 'shared123|||chore: update shared config' },
-        diffNames: { shared123: ['shared/config.js'] }, // touches a shared dir, not a package
-      });
+    expect(entries.map((e) => e.description)).toEqual(['shared change']);
+  });
 
-      const entries = await extractRepoLevelChangelogEntries('/test', RANGE, ['packages/version'], [], git);
+  it('should treat no package dirs as owning no commits', async () => {
+    const entries = await extractRepoLevelChangelogEntries('/repo', RANGE, PRESET, [], [], { git });
 
-      expect(entries).toHaveLength(1);
-      expect(entries[0].description).toBe('update shared config');
-    });
-
-    it('should treat commits to shared packages as repo-level', async () => {
-      const git = createFakeGit({
-        commits: { '*': 'core123|||feat(core): add new utility' },
-        diffNames: { core123: ['packages/core/src/index.ts'] },
-      });
-
-      const entries = await extractRepoLevelChangelogEntries(
-        '/test',
-        RANGE,
-        ['packages/version', 'packages/core'],
-        ['packages/core'],
-        git,
-      );
-
-      expect(entries).toHaveLength(1);
-      expect(entries[0].description).toBe('add new utility');
-    });
-
-    it('should exclude commits to non-shared packages from repo-level', async () => {
-      const git = createFakeGit({
-        commits: { '*': 'version123|||feat(version): add feature' },
-        diffNames: { version123: ['packages/version/src/index.ts'] },
-      });
-
-      const entries = await extractRepoLevelChangelogEntries(
-        '/test',
-        RANGE,
-        ['packages/version', 'packages/core'],
-        ['packages/core'],
-        git,
-      );
-
-      expect(entries).toHaveLength(0);
-    });
+    expect(entries).toHaveLength(3);
   });
 });

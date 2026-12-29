@@ -4,10 +4,7 @@
     "branch": "main"
   },
   "version": {
-    "preset": "conventional-commits"
-  },
-  "notes": {
-    "updateStrategy": "prepend"
+    "preset": "conventionalcommits"
   },
   "publish": {
     "npm": {

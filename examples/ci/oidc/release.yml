@@ -1,11 +1,10 @@
 # Copy to: .github/workflows/release.yml
 #
-# npm OIDC trusted publishing: no NPM_TOKEN secret. The runner exchanges a
-# GitHub-issued OIDC token for a short-lived npm token at publish time.
+# npm OIDC trusted publishing: no NPM_TOKEN secret.
 #
 # Requirements:
-#   - npm >= 9.5.0 (Node 24 ships a newer npm, so setup-node@v6 is fine).
-#   - Each package has an npm "Automation" trusted publisher configured:
+#   - npm 11.5.1 or later, which Node 24 ships.
+#   - Each package has an npm trusted publisher configured:
 #     npmjs.com -> package Settings -> Trusted publishing -> add a GitHub
 #     Actions publisher for THIS repo and THIS workflow filename.
 name: Release
@@ -16,19 +15,20 @@ on:
 
 permissions:
   contents: write
-  id-token: write # REQUIRED for OIDC — this is what mints the OIDC token
+  id-token: write # REQUIRED for OIDC: mints the OIDC token
+  pull-requests: read # releasekit release reads the merged PR's labels
 
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - uses: pnpm/action-setup@v6
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: pnpm
@@ -36,14 +36,7 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      # setup-node with registry-url writes a project .npmrc containing
-      # `_authToken=${NODE_AUTH_TOKEN}`. With OIDC there is no NODE_AUTH_TOKEN,
-      # so npm resolves it to an EMPTY token and fails with ENEEDAUTH instead of
-      # falling through to the OIDC exchange. Remove the file before publishing.
-      - name: Remove token-based .npmrc so OIDC can take over
-        run: rm -f .npmrc
-
-      - run: pnpm exec releasekit release
+      - name: Release
+        run: pnpm exec releasekit release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # No NPM_TOKEN / NODE_AUTH_TOKEN — OIDC provides auth.

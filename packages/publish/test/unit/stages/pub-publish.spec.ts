@@ -94,8 +94,11 @@ describe('pub-publish stage', () => {
   it('should skip when pub disabled', async () => {
     const { execCommand } = await import('../../../src/utils/exec.js');
     const dir = createTmpDir();
+    const pkgDir = path.join(dir, 'packages', 'my_package');
+    fs.mkdirSync(pkgDir, { recursive: true });
+    writePubspec(pkgDir, 'my_package');
     const config = getDefaultConfig();
-    // pub.enabled defaults to false
+    config.pub.enabled = false;
     const ctx = createContext(dir, { config });
 
     await runPubPublishStage(ctx);
@@ -156,6 +159,51 @@ describe('pub-publish stage', () => {
     expect(ctx.output.pub[0]?.success).toBe(true);
   });
 
+  it("should record a hybrid package's result under its update's name", async () => {
+    const dir = createTmpDir();
+    const pkgDir = path.join(dir, 'packages', 'my-package');
+    fs.mkdirSync(pkgDir, { recursive: true });
+    writePubspec(pkgDir, 'my_package');
+
+    const ctx = createContext(dir, {
+      input: {
+        dryRun: false,
+        updates: [{ packageName: 'my-package', newVersion: '0.5.0', filePath: 'packages/my-package/package.json' }],
+        changelogs: [],
+        tags: [],
+      },
+    });
+    await runPubPublishStage(ctx);
+
+    expect(ctx.output.pub[0]).toMatchObject({ packageName: 'my_package', updatePackageName: 'my-package' });
+  });
+
+  it.each([
+    ['publish', ['packages/my-package/package.json', 'packages/my-package/pubspec.yaml'], 1],
+    ['skip', ['packages/my-package/package.json'], 0],
+  ])("should %s a hybrid's pubspec.yaml by whether the version step bumped it", async (_verb, files, expected) => {
+    const { execCommand } = await import('../../../src/utils/exec.js');
+    const dir = createTmpDir();
+    const pkgDir = path.join(dir, 'packages', 'my-package');
+    fs.mkdirSync(pkgDir, { recursive: true });
+    writePubspec(pkgDir, 'my_package', '0.4.0');
+
+    const ctx = createContext(dir, {
+      input: {
+        dryRun: false,
+        updates: [
+          { packageName: 'my-package', newVersion: '0.5.0', filePath: 'packages/my-package/package.json', files },
+        ],
+        changelogs: [],
+        tags: [],
+      },
+    });
+    await runPubPublishStage(ctx);
+
+    const publishCalls = vi.mocked(execCommand).mock.calls.filter((c) => (c[1] as string[]).includes('publish'));
+    expect(publishCalls).toHaveLength(expected);
+  });
+
   it('should publish a package only once when multiple updates share the same dir', async () => {
     const { execCommand } = await import('../../../src/utils/exec.js');
     const dir = createTmpDir();
@@ -195,7 +243,6 @@ describe('pub-publish stage', () => {
     const ctx = createContext(dir);
     await runPubPublishStage(ctx);
 
-    // pub.dev API must not be queried for a custom registry
     expect(fetchMock).not.toHaveBeenCalled();
 
     const publishCalls = vi.mocked(execCommand).mock.calls.filter((c) => (c[1] as string[]).includes('publish'));
@@ -222,6 +269,26 @@ describe('pub-publish stage', () => {
 
     const publishCalls = vi.mocked(execCommand).mock.calls.filter((c) => (c[1] as string[]).includes('publish'));
     expect(publishCalls).toHaveLength(0);
+    expect(ctx.output.pub).toHaveLength(0);
+  });
+
+  it('should skip a versionless pubspec, such as a Dart workspace root beside a package.json', async () => {
+    const { execCommand } = await import('../../../src/utils/exec.js');
+    const dir = createTmpDir();
+    fs.writeFileSync(path.join(dir, 'package.json'), '{"name":"root","version":"1.0.0"}');
+    fs.writeFileSync(path.join(dir, 'pubspec.yaml'), 'name: workspace\nworkspace:\n  - packages/my_package\n');
+
+    const ctx = createContext(dir, {
+      input: {
+        dryRun: false,
+        updates: [{ packageName: 'root', newVersion: '1.1.0', filePath: 'package.json' }],
+        changelogs: [],
+        tags: [],
+      },
+    });
+    await runPubPublishStage(ctx);
+
+    expect(execCommand).not.toHaveBeenCalled();
     expect(ctx.output.pub).toHaveLength(0);
   });
 
@@ -297,7 +364,6 @@ describe('pub-publish stage', () => {
 
     const publishCalls = vi.mocked(execCommand).mock.calls.filter((c) => (c[1] as string[]).includes('publish'));
     expect(publishCalls).toHaveLength(2);
-    // pkg_b should come before pkg_a
     const cwds = publishCalls.map((c) => (c[2] as { cwd?: string })?.cwd ?? '');
     expect(cwds[0]).toContain('pkg_b');
     expect(cwds[1]).toContain('pkg_a');

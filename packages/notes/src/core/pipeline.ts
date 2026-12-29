@@ -1,27 +1,50 @@
-import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { type ChangelogRefsMode, debug, info, parseGitHubOwnerRepo, success, warn } from '@releasekit/core';
+import { assertLlmModel, configuredRefsMode, runsLlmTasks } from '@releasekit/config';
+import {
+  BREAKING_SECTION,
+  type BundledPackage,
+  debug,
+  groupChangelogSections,
+  info,
+  parseGitHubOwnerRepo,
+  renderBundledBlocks,
+  renderChangelogEntryLine,
+  resolvePackageNotes,
+  underPackageHeading,
+  unlistedEntries,
+  warn,
+} from '@releasekit/core';
 import { parseVersionOutput } from '../input/version-output.js';
 import { withContentHashCache } from '../llm/cache.js';
-import { fetchPullRequestContext, parseIssueNumbers, resolveGitHubToken } from '../llm/context/prFetcher.js';
+import { fetchPullRequestContext, resolveGitHubToken } from '../llm/context/prFetcher.js';
 import { LLM_DEFAULTS } from '../llm/defaults.js';
 import { fetchExamples } from '../llm/examples/fetcher.js';
 import type { Example, LLMProvider } from '../llm/index.js';
-import {
-  categorizeEntries,
-  createProvider,
-  enhanceAndCategorize,
-  enhanceEntries,
-  generateReleaseNotes,
-  summarizeEntries,
-} from '../llm/index.js';
+import { createProvider } from '../llm/index.js';
 import { isRetryableLLMError } from '../llm/retryable.js';
-import { type FormatVersionOptions, formatVersion, writeMarkdown } from '../output/markdown.js';
-import { writeVersionedNotes } from '../output/versioned.js';
-import { renderTemplate } from '../templates/index.js';
+import { categorizeEntries } from '../llm/tasks/categorize.js';
+import { combineDependencyEntries, markDependencyEntry } from '../llm/tasks/combine.js';
+import { enhanceEntries } from '../llm/tasks/enhance.js';
+import { enhanceAndCategorize } from '../llm/tasks/enhance-and-categorize.js';
+import { generateReleaseNotes } from '../llm/tasks/release-notes.js';
+import { summarizeEntries } from '../llm/tasks/summarize.js';
+import {
+  contributorsBlock,
+  type FormatVersionOptions,
+  formatVersion,
+  linksBlock,
+  renderMarkdown,
+  sharedPackageBlock,
+  versionSections,
+  writeChangelog,
+} from '../output/markdown.js';
+import { nestsReleaseNotes, writeVersionedNotes } from '../output/versioned.js';
+import { renderTemplate } from '../templates/loader.js';
 import { mapWithConcurrency } from '../utils/concurrency.js';
 import { withRetry } from '../utils/retry.js';
+import { ownPrNumber, releaseEntries, withContributors } from './contributors.js';
 import type {
+  ChangelogEntry,
   ChangelogInput,
   Config,
   DocumentContext,
@@ -31,37 +54,43 @@ import type {
   LLMConfig,
   PackageChangelog,
   PRContext,
+  ReleaseNotesConfig,
   TemplateContext,
   TemplateEngine,
+  TemplateEntry,
+  TemplateSection,
+  TemplateVersion,
 } from './types.js';
 
 /**
  * For dash-format compound tags (e.g. "scope-pkg-1.2.3" or "scope-pkg-1.2.3-next.1"),
  * find the index of the '-' that separates the package prefix from the semver version.
- * Scans right-to-left so pre-release dashes (e.g. the '-' in "1.2.3-next.1") are skipped.
- * Returns -1 when no semver-like segment is found (plain version tag).
  */
 function findCompoundTagSepPos(tag: string): number {
   let pos = tag.lastIndexOf('-');
   while (pos > 0) {
     const afterDash = pos + 1;
     if (tag.charCodeAt(afterDash) >= 48 && tag.charCodeAt(afterDash) <= 57) {
-      // Digit after dash — confirm semver-like by requiring ≥2 dots in the remainder
       let dots = 0;
       for (let i = afterDash; i < tag.length; i++) {
-        if (tag[i] === '.') dots++;
+        if (tag[i] === '.') {
+          dots++;
+        }
       }
-      if (dots >= 2) return pos;
+      if (dots >= 2) {
+        return pos;
+      }
     }
     pos = tag.lastIndexOf('-', pos - 1);
   }
   return -1;
 }
 
-/** True when position `i` in `tag` begins a semver version: a digit, or a `v` immediately followed by a digit. */
 function isVersionStartAt(tag: string, i: number): boolean {
   const c = tag.charCodeAt(i);
-  if (c >= 48 && c <= 57) return true;
+  if (c >= 48 && c <= 57) {
+    return true;
+  }
   if (tag[i] === 'v') {
     const n = tag.charCodeAt(i + 1);
     return n >= 48 && n <= 57;
@@ -69,59 +98,47 @@ function isVersionStartAt(tag: string, i: number): boolean {
   return false;
 }
 
-function generateCompareUrl(repoUrl: string, from: string, to: string, packageName?: string): string {
-  // Check if using package-specific tags (from version contains @ and package name)
+function generateCompareUrl(repoUrl: string, from: string, to: string, packageName?: string, tag?: string): string {
   const isPackageSpecific = from.includes('@') && packageName && from.includes(packageName);
 
-  let fromVersion: string;
   let toVersion: string;
 
-  if (isPackageSpecific) {
-    // For package-specific tags, construct full tag format for both from and to
-    // from: @releasekit/version@v0.2.0-next.9 -> keep as is
+  if (tag) {
+    toVersion = tag;
+  } else if (isPackageSpecific) {
     // to: 0.2.0-next.10 -> @releasekit/version@v0.2.0-next.10
-    fromVersion = from;
     toVersion = `${packageName}@${to.startsWith('v') ? '' : 'v'}${to}`;
   } else {
-    // Detect compound tags like "scope-pkg-v1.2.3" (dash-format package-specific tags).
-    // Use index-based string operations instead of regex to avoid ReDoS on inputs with
-    // many repeated digits (polynomial backtracking with lazy + greedy quantifiers).
+    // Index-based string operations instead of regex to avoid ReDoS on inputs with many repeated digits.
     const toClean = to.replace(/^v/, '');
     const atPos = from.lastIndexOf('@');
     const dashVPos = from.lastIndexOf('-v');
     if (atPos > 0 && isVersionStartAt(from, atPos + 1)) {
       // Sanitized package-specific tag: "<de-scoped-name>@[v]<version>" (e.g. "scope-pkg@v1.2.3").
-      // formatTag always strips the "@scope/", so the raw package name never appears literally and
-      // the isPackageSpecific check above can't match it. Keep the "<name>@" prefix and re-attach the
-      // new version, preserving a "v" only if the original tag had one.
-      fromVersion = from;
+      // tagTemplate's ${packageName} strips the "@scope/", so the isPackageSpecific check above can't match it.
       toVersion = `${from.slice(0, atPos + 1)}${from[atPos + 1] === 'v' ? 'v' : ''}${toClean}`;
     } else if (dashVPos > 0 && from.charCodeAt(dashVPos + 2) >= 48 && from.charCodeAt(dashVPos + 2) <= 57) {
-      // "-v" followed by a digit → compound tag with explicit "v" prefix
-      fromVersion = from;
+      // Compound tag with "v" prefix (e.g. "scope-pkg-v1.2.3")
       toVersion = `${from.slice(0, dashVPos + 1)}v${toClean}`;
     } else {
       const sepPos = findCompoundTagSepPos(from);
       if (sepPos > 0) {
-        // Compound tag without "v" prefix (e.g. "scope-pkg-1.2.3" or "scope-pkg-1.2.3-next.1")
-        fromVersion = from;
         toVersion = `${from.slice(0, sepPos + 1)}${toClean}`;
       } else {
-        // Plain version tag (e.g. "v1.2.3" or "1.2.3") — strip leading v for consistency
-        fromVersion = from.replace(/^v/, '');
-        toVersion = toClean;
+        // Plain version tag (e.g. "v1.2.3" or "1.2.3")
+        toVersion = `${from.startsWith('v') ? 'v' : ''}${toClean}`;
       }
     }
   }
 
   if (/gitlab\.com/i.test(repoUrl)) {
-    return `${repoUrl}/-/compare/${fromVersion}...${toVersion}`;
+    return `${repoUrl}/-/compare/${from}...${toVersion}`;
   }
   if (/bitbucket\.org/i.test(repoUrl)) {
-    return `${repoUrl}/branches/compare/${fromVersion}..${toVersion}`;
+    return `${repoUrl}/branches/compare/${from}..${toVersion}`;
   }
   // GitHub and generic git hosts
-  return `${repoUrl}/compare/${fromVersion}...${toVersion}`;
+  return `${repoUrl}/compare/${from}...${toVersion}`;
 }
 
 export type RawCategory = { category: string; entries: import('./types.js').ChangelogEntry[] };
@@ -132,7 +149,9 @@ export function buildOrderedCategories(
 ): EnhancedCategory[] {
   const order = configCategories?.map((c) => c.name) ?? [];
   const mapped = rawCategories.map((c) => ({ name: c.category, entries: c.entries }));
-  if (order.length === 0) return mapped;
+  if (order.length === 0) {
+    return mapped;
+  }
   return mapped.sort((a, b) => {
     const ai = order.indexOf(a.name);
     const bi = order.indexOf(b.name);
@@ -143,7 +162,7 @@ export function buildOrderedCategories(
 export function createTemplateContext(pkg: PackageChangelog): TemplateContext {
   const compareUrl =
     pkg.repoUrl && pkg.previousVersion
-      ? generateCompareUrl(pkg.repoUrl, pkg.previousVersion, pkg.version, pkg.packageName)
+      ? generateCompareUrl(pkg.repoUrl, pkg.previousVersion, pkg.version, pkg.packageName, pkg.tag)
       : undefined;
 
   return {
@@ -158,7 +177,41 @@ export function createTemplateContext(pkg: PackageChangelog): TemplateContext {
   };
 }
 
-export function createDocumentContext(contexts: TemplateContext[], repoUrl?: string): DocumentContext {
+function toTemplateVersion(ctx: TemplateContext, options: FormatVersionOptions): TemplateVersion {
+  const refs = options.refs ?? 'link';
+  const withLine = ({ dependency: _, ...entry }: ChangelogEntry): TemplateEntry => ({
+    ...entry,
+    line: renderChangelogEntryLine(entry, refs, ctx.repoUrl),
+  });
+
+  const toTemplateSection = (s: { label: string; items: ChangelogEntry[] }): TemplateSection => ({
+    label: s.label,
+    entries: s.items.map(withLine),
+  });
+
+  const { enhanced, sharedEntries, bundled, ...rest } = ctx;
+  const { categories: _, ...prose } = enhanced ?? {};
+  return {
+    ...rest,
+    entries: ctx.entries.map(withLine),
+    sections: versionSections(ctx, options.categoryOrder).map(toTemplateSection),
+    shared: groupChangelogSections(sharedEntries ?? [], (e) => e).map(toTemplateSection),
+    bundled: (bundled ?? []).map(({ entries, linkedEntries: _linked, ...pkg }) => ({
+      ...pkg,
+      sections: groupChangelogSections(entries.map(underPackageHeading), (e) => e).map(toTemplateSection),
+    })),
+    // Set even when absent: EJS throws on a bare `enhanced` that isn't a key.
+    enhanced: prose.summary || prose.releaseNotes ? prose : undefined,
+  };
+}
+
+export function createDocumentContext(
+  contexts: TemplateContext[],
+  repoUrl: string | undefined,
+  options: FormatVersionOptions,
+  sharedEntries: ChangelogEntry[] = [],
+): DocumentContext {
+  const refs = options.refs ?? 'link';
   const compareUrls: Record<string, string> = {};
   for (const ctx of contexts) {
     if (ctx.compareUrl) {
@@ -171,14 +224,80 @@ export function createDocumentContext(contexts: TemplateContext[], repoUrl?: str
       name: contexts[0]?.packageName ?? 'project',
       repoUrl,
     },
-    versions: contexts,
+    versions: contexts.map((ctx) => toTemplateVersion(ctx, options)),
     compareUrls: Object.keys(compareUrls).length > 0 ? compareUrls : undefined,
+    shared: groupChangelogSections(sharedEntries, (e) => e).map((s) => ({
+      label: s.label,
+      entries: s.items.map((entry) => ({
+        ...entry,
+        line: renderChangelogEntryLine(entry, refs, repoUrl ?? null),
+      })),
+    })),
   };
+}
+
+function createLlmProvider(llmConfig: LLMConfig & { model: string }): LLMProvider {
+  const rawProvider = createProvider(llmConfig);
+  // Innermost, so a cache hit skips both the provider call and the retry wrapper.
+  const baseProvider = llmConfig.cache
+    ? withContentHashCache(rawProvider, { model: llmConfig.model, baseURL: llmConfig.baseURL })
+    : rawProvider;
+  const retryOpts = llmConfig.retry ?? LLM_DEFAULTS.retry;
+  const configOptions = llmConfig.options;
+  return {
+    name: baseProvider.name,
+    capabilities: baseProvider.capabilities,
+    complete: (messages, opts) =>
+      withRetry(() => baseProvider.complete(messages, { ...configOptions, ...opts }), {
+        ...retryOpts,
+        shouldRetry: isRetryableLLMError,
+      }),
+  };
+}
+
+/** Once per entry, however many primaries bundle its package. */
+async function enhanceBundledEntries(
+  entries: readonly ChangelogEntry[],
+  llmConfig: LLMConfig & { model: string },
+  withContext: (entry: ChangelogEntry) => ChangelogEntry,
+): Promise<Map<ChangelogEntry, ChangelogEntry>> {
+  const raw = [...new Set(entries)];
+  if (raw.length === 0) {
+    return new Map();
+  }
+  try {
+    info(`Enhancing ${raw.length} bundled entries with LLM...`);
+    const enhanced = await enhanceEntries(
+      createLlmProvider(llmConfig),
+      raw.map(withContext),
+      { style: llmConfig.style, prompts: llmConfig.prompts },
+      llmConfig.concurrency,
+    );
+    return new Map(raw.map((entry, i) => [entry, enhanced[i] ?? entry]));
+  } catch (error) {
+    warn(`LLM enhance of bundled entries failed: ${error instanceof Error ? error.message : String(error)}.`);
+    return new Map();
+  }
+}
+
+/** Description only: categorize's scope and leadIn don't belong in a section grouped by type. */
+function ownWording(
+  raw: readonly TemplateContext[],
+  processed: readonly TemplateContext[],
+): Map<ChangelogEntry, ChangelogEntry> {
+  const rawByPackage = new Map(raw.map((ctx) => [ctx.packageName, ctx.entries]));
+  const wording = new Map<ChangelogEntry, ChangelogEntry>();
+  for (const ctx of processed) {
+    rawByPackage.get(ctx.packageName)?.forEach((entry, i) => {
+      wording.set(entry, { ...entry, description: ctx.entries[i]?.description ?? entry.description });
+    });
+  }
+  return wording;
 }
 
 async function processWithLLM(
   context: TemplateContext,
-  llmConfig: LLMConfig,
+  llmConfig: LLMConfig & { model: string },
   examples: Example[],
   packageNames: string[],
 ): Promise<TemplateContext> {
@@ -188,7 +307,8 @@ async function processWithLLM(
     version: context.version,
     previousVersion: context.previousVersion ?? undefined,
     date: context.date,
-    categories: llmConfig.categories,
+    // The commit's breaking flag, not the model, puts an entry under Breaking.
+    categories: llmConfig.categories?.filter((c) => c.name !== BREAKING_SECTION),
     style: llmConfig.style,
     scopes: llmConfig.scopes,
     prompts: llmConfig.prompts,
@@ -196,9 +316,9 @@ async function processWithLLM(
     packageNames,
   };
 
-  const enhanced: EnhancedData = {
-    entries: context.entries,
-  };
+  const combineDependencies = llmConfig.combineDependencies !== false;
+  let entries = combineDependencies ? context.entries.map(markDependencyEntry) : context.entries;
+  const enhanced: EnhancedData = {};
 
   let provider: LLMProvider;
   try {
@@ -207,32 +327,15 @@ async function processWithLLM(
       info(`LLM base URL: ${llmConfig.baseURL}`);
     }
 
-    const rawProvider = createProvider(llmConfig);
-    // Opt-in on-disk cache (innermost, so a hit skips both the provider call and the retry wrapper).
-    const baseProvider = llmConfig.cache
-      ? withContentHashCache(rawProvider, { model: llmConfig.model, baseURL: llmConfig.baseURL })
-      : rawProvider;
-    const retryOpts = llmConfig.retry ?? LLM_DEFAULTS.retry;
-    const configOptions = llmConfig.options;
-    provider = {
-      name: baseProvider.name,
-      capabilities: baseProvider.capabilities,
-      // Fail fast on non-transient errors (4xx auth/validation); only retry timeout/429/5xx/network.
-      complete: (messages, opts) =>
-        withRetry(() => baseProvider.complete(messages, { ...configOptions, ...opts }), {
-          ...retryOpts,
-          shouldRetry: isRetryableLLMError,
-        }),
-    };
+    provider = createLlmProvider(llmConfig);
 
     const activeTasks = Object.entries(tasks)
       .filter(([, enabled]) => enabled)
       .map(([name]) => name);
     info(`Running LLM tasks: ${activeTasks.join(', ')}`);
   } catch (error) {
-    // Provider setup failed — nothing computed yet, so fall back to the raw context.
     warn(`LLM setup failed: ${error instanceof Error ? error.message : String(error)}`);
-    warn('Falling back to non-LLM changelog rendering. Check your LLM config or set RELEASEKIT_DEBUG=1 for details.');
+    warn('Falling back to non-LLM release notes. Check your LLM config or set RELEASEKIT_DEBUG=1 for details.');
     return context;
   }
 
@@ -245,10 +348,10 @@ async function processWithLLM(
   if (tasks.enhance && tasks.categorize) {
     try {
       info('Enhancing and categorizing entries with LLM...');
-      const result = await enhanceAndCategorize(provider, context.entries, llmContext);
-      enhanced.entries = result.enhancedEntries;
+      const result = await enhanceAndCategorize(provider, entries, llmContext);
+      entries = result.enhancedEntries;
       enhanced.categories = buildOrderedCategories(result.categories, llmContext.categories);
-      info(`Enhanced ${enhanced.entries.length} entries into ${result.categories.length} categories`);
+      info(`Enhanced ${entries.length} entries into ${result.categories.length} categories`);
     } catch (error) {
       taskFailed('enhance+categorize', error);
     }
@@ -256,8 +359,8 @@ async function processWithLLM(
     if (tasks.enhance) {
       try {
         info('Enhancing entries with LLM...');
-        enhanced.entries = await enhanceEntries(provider, context.entries, llmContext, llmConfig.concurrency);
-        info(`Enhanced ${enhanced.entries.length} entries`);
+        entries = await enhanceEntries(provider, entries, llmContext, llmConfig.concurrency);
+        info(`Enhanced ${entries.length} entries`);
       } catch (error) {
         taskFailed('enhance', error);
       }
@@ -266,7 +369,7 @@ async function processWithLLM(
     if (tasks.categorize) {
       try {
         info('Categorizing entries with LLM...');
-        const categorized = await categorizeEntries(provider, enhanced.entries, llmContext);
+        const categorized = await categorizeEntries(provider, entries, llmContext);
         enhanced.categories = buildOrderedCategories(categorized, llmContext.categories);
         info(`Created ${categorized.length} categories`);
       } catch (error) {
@@ -275,10 +378,16 @@ async function processWithLLM(
     }
   }
 
-  if (tasks.summarize) {
+  if (combineDependencies && enhanced.categories) {
+    enhanced.categories = await combineDependencyEntries(provider, enhanced.categories, llmConfig.style);
+  }
+
+  const hasNotesContent = entries.length > 0 || !(context.bundled?.length || context.sharedEntries?.length);
+
+  if (tasks.summarize && hasNotesContent) {
     try {
       info('Summarizing entries with LLM...');
-      enhanced.summary = await summarizeEntries(provider, enhanced.entries, llmContext);
+      enhanced.summary = await summarizeEntries(provider, entries, llmContext);
       if (enhanced.summary) {
         info('Summary generated successfully');
         debug(`Summary: ${enhanced.summary.substring(0, 100)}...`);
@@ -290,10 +399,10 @@ async function processWithLLM(
     }
   }
 
-  if (tasks.releaseNotes) {
+  if (tasks.releaseNotes && hasNotesContent) {
     try {
       info('Generating release notes with LLM...');
-      enhanced.releaseNotes = await generateReleaseNotes(provider, enhanced.entries, llmContext);
+      enhanced.releaseNotes = await generateReleaseNotes(provider, entries, llmContext);
       if (enhanced.releaseNotes) {
         info('Release notes generated successfully');
       } else {
@@ -306,62 +415,79 @@ async function processWithLLM(
 
   return {
     ...context,
+    entries,
     enhanced,
   };
 }
 
-function getBuiltinTemplatePath(style: string): string {
-  let packageRoot: string;
-
-  try {
-    const currentUrl = import.meta.url;
-    packageRoot = path.dirname(new URL(currentUrl).pathname);
-    packageRoot = path.join(packageRoot, '..', '..');
-  } catch {
-    packageRoot = __dirname;
+function withBundled(
+  ctx: TemplateContext,
+  bundled: BundledPackage<ChangelogEntry>[],
+  foldDependencies: boolean,
+): TemplateContext {
+  if (bundled.length === 0) {
+    return ctx;
   }
-
-  return path.join(packageRoot, 'templates', style);
+  // A primary bumped only for its bundled packages: they are its notes, not its placeholder.
+  const entries = ctx.entries.filter((e) => e.description !== `Update version to ${ctx.version}`);
+  if (!foldDependencies) {
+    return { ...ctx, entries, bundled };
+  }
+  const moves = (e: ChangelogEntry): boolean => !e.breaking && Boolean(markDependencyEntry(e).dependency);
+  const kept = bundled
+    .map((pkg) => ({ ...pkg, entries: pkg.entries.filter((e) => !moves(e)) }))
+    .filter((pkg) => pkg.releases || pkg.entries.length > 0);
+  return {
+    ...ctx,
+    entries: [...entries, ...bundled.flatMap((pkg) => pkg.entries.filter(moves))],
+    ...(kept.length > 0 ? { bundled: kept } : {}),
+  };
 }
 
-async function generateWithTemplate(
-  contexts: TemplateContext[],
-  templatesConfig: { path?: string; engine?: string } | undefined,
-  outputPath: string,
-  repoUrl: string | undefined,
-  dryRun: boolean,
-): Promise<void> {
-  let templatePath: string;
+function withoutThanks(ctx: TemplateContext): TemplateContext {
+  const strip = (entries: ChangelogEntry[]): ChangelogEntry[] =>
+    entries.map(({ descriptionSuffix: _thanks, ...entry }) => entry);
+  return {
+    ...ctx,
+    sharedEntries: ctx.sharedEntries && strip(ctx.sharedEntries),
+    bundled: ctx.bundled?.map((pkg) => ({ ...pkg, entries: strip(pkg.entries) })),
+  };
+}
 
-  if (templatesConfig?.path) {
-    templatePath = path.resolve(templatesConfig.path);
-  } else {
-    templatePath = getBuiltinTemplatePath('keep-a-changelog');
+// Never the changelog document - release notes aren't a changelog.
+function renderReleaseNotes(
+  ctx: TemplateContext,
+  output: 'file' | 'release',
+  releaseNotesConfig: ReleaseNotesConfig,
+  fmtOpts: FormatVersionOptions,
+): string {
+  if (releaseNotesConfig.templates?.path) {
+    const templatePath = path.resolve(releaseNotesConfig.templates.path);
+    const docCtx = {
+      ...createDocumentContext([ctx], ctx.repoUrl ?? undefined, fmtOpts),
+      perPackage: true,
+      output,
+    };
+    return renderTemplate(templatePath, docCtx, releaseNotesConfig.templates.engine as TemplateEngine | undefined)
+      .content;
   }
-
-  const documentContext = createDocumentContext(contexts, templatesConfig?.path ? undefined : repoUrl);
-
-  const result = renderTemplate(templatePath, documentContext, templatesConfig?.engine as TemplateEngine | undefined);
-
-  if (dryRun) {
-    info(`[DRY RUN] Changelog preview (would write to ${outputPath}):`);
-    info(result.content);
-    return;
-  }
-
-  if (outputPath === '-') {
-    process.stdout.write(result.content);
-    return;
-  }
-
-  const dir = path.dirname(outputPath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-
-  fs.writeFileSync(outputPath, result.content, 'utf-8');
-  const label = /changelog/i.test(outputPath) ? 'Changelog' : 'Release notes';
-  success(`${label} written to ${outputPath} (using ${result.engine} template)`);
+  const refs = fmtOpts.refs ?? 'link';
+  const prose = ctx.enhanced?.releaseNotes;
+  const contributors = contributorsBlock(ctx, releaseNotesConfig.contributors);
+  const contentFmtOpts = contributors ? { ...fmtOpts, links: undefined } : fmtOpts;
+  // The prose can't thank anyone inline, so the sections beside it leave thanks to the list too.
+  const beside = prose ? withoutThanks(ctx) : ctx;
+  const own = prose
+    ? [prose.trimEnd(), sharedPackageBlock(beside, refs)]
+    : [formatVersion(ctx, contentFmtOpts).trimEnd()];
+  const links = contributors && !prose ? linksBlock(ctx, fmtOpts.links) : undefined;
+  const blocks = [
+    ...own,
+    ...renderBundledBlocks(beside.bundled ?? [], 3, refs, ctx.repoUrl),
+    contributors,
+    links,
+  ].filter((block): block is string => !!block);
+  return prose && blocks.length === 1 ? prose : `${blocks.join('\n\n')}\n`;
 }
 
 export interface PipelineResult {
@@ -375,18 +501,18 @@ export interface PipelineResult {
 
 export interface PipelineOptions {
   /**
-   * Skip the LLM pass and the release-notes file write (RELEASE_NOTES.md).
-   * Per-package CHANGELOG.md is unaffected. Use during standing-PR update so the
+   * Skip the LLM pass and the release-notes file write. Use during standing-PR update so the
    * standing-PR workflow doesn't depend on LLM availability and doesn't pay for
    * an LLM call on every push to main.
    */
   skipReleaseNotes?: boolean;
-  /**
-   * Skip the changelog file writes (CHANGELOG.md). LLM + release-notes generation
-   * are unaffected. Use during publish from manifest to regenerate only the
-   * release notes against an already-bumped tree.
-   */
+  /** Use during publish from manifest to regenerate only the release notes against an already-bumped tree. */
   skipChangelogs?: boolean;
+  /**
+   * Generate release notes only for these packages, and no changelogs. The other packages still count toward the
+   * release-notes file layout.
+   */
+  releaseNotesFor?: string[];
 }
 
 export async function runPipeline(
@@ -397,37 +523,124 @@ export async function runPipeline(
 ): Promise<PipelineResult> {
   debug(`Processing ${input.packages.length} package(s)`);
 
-  let contexts = input.packages.map(createTemplateContext);
+  // The changelog renders from these; LLM output goes only to release surfaces.
+  const changelogContexts = input.packages.map(createTemplateContext);
+  const releaseNotesFor = pipelineOptions?.releaseNotesFor;
+  let releaseNotesContexts = releaseNotesFor
+    ? changelogContexts.filter((ctx) => releaseNotesFor.includes(ctx.packageName))
+    : changelogContexts;
 
-  // changelog defaults to on (mode: root) when omitted; false = explicitly disabled.
-  // mode defaults to 'root' for any object config that omits it (e.g. { file: 'CHANGES.md' }).
   const changelogConfig = config.changelog === false ? false : { mode: 'root' as const, ...(config.changelog ?? {}) };
-  // releaseNotes: undefined = off (default), false = explicitly disabled, object = configured.
-  // Notes always flow to the GitHub release body; in-repo file output is opt-in via `file.dir`.
   const releaseNotesConfig =
     config.releaseNotes === false || config.releaseNotes === undefined ? undefined : config.releaseNotes;
 
-  const llmConfig = releaseNotesConfig?.llm;
-  // The LLM pass is part of release-notes generation: enhanced text only flows into the
-  // release-notes output (and the per-package map returned to callers). When release notes
-  // are skipped, the LLM call is wasted compute, so gate them together.
-  if (llmConfig && !process.env.CHANGELOG_NO_LLM && !pipelineOptions?.skipReleaseNotes) {
-    info('Processing with LLM enhancement');
+  const sharedEntries = input.sharedEntries ?? [];
+  const run = { changelogs: input.packages, sharedEntries, bundledReleases: input.bundledReleases };
+  const notesByPackage = new Map(
+    input.packages.map((pkg) => [pkg.packageName, resolvePackageNotes(run, pkg, config.githubRelease)]),
+  );
+  let enhancedBundled = new Map<ChangelogEntry, ChangelogEntry>();
 
+  const llmConfig = releaseNotesConfig?.llm;
+  const llmTasksEnabled = llmConfig ? runsLlmTasks(llmConfig, pipelineOptions?.skipReleaseNotes) : false;
+  if (llmConfig && llmTasksEnabled) {
+    assertLlmModel(llmConfig);
+    info('Processing with LLM enhancement');
+  }
+
+  const withShared = (ctx: TemplateContext): TemplateContext => {
+    const projectWide = notesByPackage.get(ctx.packageName)?.projectWide ?? [];
+    return projectWide.length > 0 ? { ...ctx, sharedEntries: projectWide } : ctx;
+  };
+  // Prose replaces the primary's own entries, so an update moved there wouldn't be listed at all.
+  const foldDependencies = Boolean(
+    llmTasksEnabled &&
+      llmConfig?.tasks?.categorize &&
+      !llmConfig.tasks.releaseNotes &&
+      llmConfig.combineDependencies !== false,
+  );
+  releaseNotesContexts = releaseNotesContexts
+    .map(withShared)
+    .map((ctx) => withBundled(ctx, notesByPackage.get(ctx.packageName)?.bundled ?? [], foldDependencies));
+  // Later steps copy the entries, and the LLM's wording is keyed by these originals.
+  const originalContexts = releaseNotesContexts;
+
+  const contributorsConfig = pipelineOptions?.skipReleaseNotes ? undefined : releaseNotesConfig?.contributors;
+  const pullRequestsEnabled = Boolean(llmConfig && llmTasksEnabled && llmConfig.context?.pullRequests !== false);
+  // Enhance only: categorize would nest its categories under each bundled package's heading.
+  const bundledEntries =
+    llmConfig && llmTasksEnabled && llmConfig.tasks?.enhance
+      ? originalContexts.flatMap((ctx) => (ctx.bundled ?? []).flatMap((pkg) => pkg.entries))
+      : [];
+  const prCache = new Map<number, PRContext | null>();
+  const repoUrl = releaseNotesContexts[0]?.repoUrl ?? input.metadata?.repoUrl;
+  const ownerRepo = repoUrl ? parseGitHubOwnerRepo(repoUrl) : null;
+  // Only an entry's own PR describes its change; a PR named by a closing ref is a different change.
+  const contextPrNumbers = pullRequestsEnabled
+    ? [...releaseNotesContexts.flatMap((ctx) => ctx.entries), ...bundledEntries].flatMap(
+        (entry) => ownPrNumber(entry) ?? [],
+      )
+    : [];
+  const contributorPrNumbers = contributorsConfig
+    ? releaseNotesContexts.flatMap((ctx) => releaseEntries(ctx).flatMap((entry) => ownPrNumber(entry) ?? []))
+    : [];
+  const allPrNumbers = [...new Set([...contextPrNumbers, ...contributorPrNumbers])];
+
+  if (contributorsConfig && !ownerRepo && contributorPrNumbers.length > 0) {
+    warn('Contributors need a GitHub repository URL — rendering no credits');
+  }
+
+  if (ownerRepo && allPrNumbers.length > 0) {
+    const token = resolveGitHubToken();
+    if (!token) {
+      if (pullRequestsEnabled && contributorsConfig) {
+        warn('No GitHub token available — skipping PR context and contributor fetch (set GITHUB_TOKEN to enable)');
+      } else if (contributorsConfig) {
+        warn('No GitHub token available — skipping contributor fetch (set GITHUB_TOKEN to enable)');
+      } else {
+        warn('No GitHub token available — skipping PR context fetch (set GITHUB_TOKEN to enable)');
+      }
+    } else {
+      debug(`Fetching ${allPrNumbers.length} PR(s)`);
+      await fetchPullRequestContext(ownerRepo.owner, ownerRepo.repo, allPrNumbers, token, prCache);
+      debug(`Loaded data for ${prCache.size} PR(s)`);
+      const unfetched = new Set(contributorPrNumbers.filter((number) => !prCache.has(number)));
+      if (unfetched.size > 0) {
+        warn(
+          `Could not look up ${unfetched.size} PR(s) for contributor credits, so their authors are not credited (set RELEASEKIT_DEBUG=1 for details)`,
+        );
+      }
+    }
+  }
+
+  if (contributorsConfig) {
+    releaseNotesContexts = releaseNotesContexts.map((ctx) => withContributors(ctx, prCache, contributorsConfig));
+  }
+
+  const withPrContext = (entry: ChangelogEntry): ChangelogEntry => {
+    const number = ownPrNumber(entry);
+    const pr = number === undefined ? undefined : prCache.get(number);
+    return pr ? { ...entry, context: { prs: [pr] } } : entry;
+  };
+  if (pullRequestsEnabled && prCache.size > 0) {
+    releaseNotesContexts = releaseNotesContexts.map((ctx) => ({ ...ctx, entries: ctx.entries.map(withPrContext) }));
+  }
+
+  if (llmConfig && llmTasksEnabled) {
+    // Narrows `model` for this block; the check above already ran before any fetch.
+    assertLlmModel(llmConfig);
     const examplesCount = llmConfig.examples ?? 3;
-    const repoUrl = contexts[0]?.repoUrl ?? input.metadata?.repoUrl;
-    const ownerRepo = repoUrl ? parseGitHubOwnerRepo(repoUrl) : null;
     const examplesByPackage = new Map<string, Example[]>();
 
     if (examplesCount > 0 && ownerRepo) {
       await Promise.all(
-        contexts.map(async (ctx) => {
+        releaseNotesContexts.map(async (ctx) => {
           const examples = await fetchExamples({
             owner: ownerRepo.owner,
             repo: ownerRepo.repo,
             packageName: ctx.packageName,
             count: examplesCount,
-            isMonorepo: contexts.length > 1,
+            isMonorepo: input.packages.length > 1,
           });
           examplesByPackage.set(ctx.packageName, examples);
           if (examples.length > 0) {
@@ -437,87 +650,89 @@ export async function runPipeline(
       );
     }
 
-    // Fetch PR context for all entries across all packages
-    const prCache = new Map<number, PRContext | null>();
-    const pullRequestsEnabled = llmConfig.context?.pullRequests !== false;
-    if (pullRequestsEnabled && ownerRepo) {
-      const allIssueNumbers = [
-        ...new Set(contexts.flatMap((ctx) => ctx.entries.flatMap((e) => parseIssueNumbers(e.issueIds ?? [])))),
-      ];
-
-      if (allIssueNumbers.length > 0) {
-        const token = resolveGitHubToken();
-        if (!token) {
-          warn('No GitHub token available — skipping PR context fetch (set GITHUB_TOKEN to enable)');
-        } else {
-          debug(`Fetching PR context for ${allIssueNumbers.length} issue(s)`);
-          await fetchPullRequestContext(ownerRepo.owner, ownerRepo.repo, allIssueNumbers, token, prCache);
-          debug(`Loaded PR context for ${prCache.size} issue(s)`);
-        }
-      }
-    }
-
-    // Decorate entries with fetched PR context
-    if (prCache.size > 0) {
-      contexts = contexts.map((ctx) => ({
-        ...ctx,
-        entries: ctx.entries.map((entry) => {
-          const prs = parseIssueNumbers(entry.issueIds ?? [])
-            .map((n) => prCache.get(n))
-            .filter((pr): pr is PRContext => pr != null);
-          return prs.length > 0 ? { ...entry, context: { prs } } : entry;
-        }),
-      }));
-    }
-
-    const allPackageNames = contexts.map((c) => c.packageName);
+    const allPackageNames = input.packages.map((p) => p.packageName);
     // Bound cross-package fan-out with the same `concurrency` knob used within a package, so a large
     // monorepo doesn't open one in-flight LLM request per package all at once and trip rate limits.
     const concurrency = llmConfig.concurrency ?? LLM_DEFAULTS.concurrency;
-    contexts = await mapWithConcurrency(contexts, concurrency, (ctx) =>
+    releaseNotesContexts = await mapWithConcurrency(releaseNotesContexts, concurrency, (ctx) =>
       processWithLLM(ctx, llmConfig, examplesByPackage.get(ctx.packageName) ?? [], allPackageNames),
     );
+
+    if (bundledEntries.length > 0) {
+      // So a package's own notes and its bundled sections read the same.
+      const own = ownWording(originalContexts, releaseNotesContexts);
+      const rest = bundledEntries.filter((e) => !own.has(e));
+      const enhanced = await enhanceBundledEntries(rest, llmConfig, withPrContext);
+      enhancedBundled = new Map([...own, ...enhanced]);
+    }
   }
+
+  releaseNotesContexts = releaseNotesContexts.map((ctx, c) => {
+    if (!ctx.bundled) {
+      return ctx;
+    }
+    const originals = originalContexts[c]?.bundled;
+    const bundled = ctx.bundled.map((pkg, p) => ({
+      ...pkg,
+      entries: pkg.entries.map((e, i) => {
+        const original = originals?.[p]?.entries[i];
+        return { ...e, ...(original && enhancedBundled.get(original)) };
+      }),
+    }));
+    return { ...ctx, bundled };
+  });
 
   const files: string[] = [];
 
   const fmtOpts: FormatVersionOptions = {
-    includePackageName: contexts.length > 1 || contexts.some((c) => c.packageName.includes('/')),
+    includePackageName: input.packages.length > 1 || changelogContexts.some((c) => c.packageName.includes('/')),
     categoryOrder: llmConfig?.categoryOrder,
     links: releaseNotesConfig?.links,
     firstRelease: releaseNotesConfig?.firstRelease,
-    refs: (changelogConfig !== false ? changelogConfig.refs : undefined) ?? 'link',
+    refs: configuredRefsMode(config),
   };
 
-  if (!pipelineOptions?.skipChangelogs && changelogConfig !== false && changelogConfig.mode) {
+  if (!pipelineOptions?.skipChangelogs && !releaseNotesFor && changelogConfig !== false && changelogConfig.mode) {
     const fileName = changelogConfig.file ?? 'CHANGELOG.md';
     const mode = changelogConfig.mode;
+    const templates = changelogConfig.templates;
+
+    const renderChangelog = (
+      ctxs: TemplateContext[],
+      options: FormatVersionOptions,
+      runSharedEntries?: ChangelogEntry[],
+    ): string =>
+      templates?.path
+        ? renderTemplate(
+            path.resolve(templates.path),
+            createDocumentContext(ctxs, ctxs[0]?.repoUrl ?? undefined, options, runSharedEntries),
+            templates.engine,
+          ).content
+        : renderMarkdown(ctxs, options, runSharedEntries);
 
     info(`Generating changelog → ${fileName}`);
 
     try {
       if (mode === 'root' || mode === 'both') {
-        if (changelogConfig.templates?.path) {
-          await generateWithTemplate(
-            contexts,
-            changelogConfig.templates,
-            fileName,
-            contexts[0]?.repoUrl ?? undefined,
-            dryRun,
-          );
-        } else {
-          writeMarkdown(fileName, contexts, config, dryRun, fmtOpts);
+        const runEntries = changelogContexts.flatMap((ctx) => ctx.entries);
+        writeChangelog(
+          fileName,
+          renderChangelog(changelogContexts, fmtOpts, unlistedEntries(sharedEntries, runEntries)),
+          dryRun,
+        );
+        if (!dryRun) {
+          files.push(fileName);
         }
-        if (!dryRun) files.push(fileName);
       }
 
       if (mode === 'packages' || mode === 'both') {
+        const refs = fmtOpts.refs;
         const monoFiles = await writeMonorepoFiles(
-          contexts,
+          changelogContexts.map(withShared).map((ctx) => ({ ...ctx, entries: ctx.entries.map(underPackageHeading) })),
           config,
           dryRun,
-          changelogConfig.file ?? 'CHANGELOG.md',
-          fmtOpts.refs ?? 'link',
+          fileName,
+          (ctxs) => renderChangelog(ctxs, { refs }),
         );
         files.push(...monoFiles);
       }
@@ -526,75 +741,42 @@ export async function runPipeline(
     }
   }
 
-  // Release-notes file output is opt-in and always per-version (immutable file per release). Notes
-  // also flow to the GitHub release body via `releaseNotesResult` below regardless of file output.
   if (!pipelineOptions?.skipReleaseNotes && releaseNotesConfig?.file?.dir) {
     const dir = releaseNotesConfig.file.dir;
     info(`Generating release notes → ${dir}`);
 
     try {
-      const { detectMonorepo } = await import('../monorepo/aggregator.js');
-      // Nest by package whenever the repo has more than one package (a monorepo), so independent
-      // per-package releases — one context per run — can't collide on release-notes/<version>.md.
-      const nested = detectMonorepo(process.cwd()).isMonorepo || contexts.length > 1;
+      const nested = nestsReleaseNotes(input.packages.length);
 
-      // Content precedence: a template (the docs-site frontmatter hook) wins, else LLM prose, else a
-      // clean single-release section. Never the changelog document — release notes aren't a changelog.
-      const renderContent = (ctx: TemplateContext): string => {
-        if (releaseNotesConfig.templates?.path) {
-          const templatePath = path.resolve(releaseNotesConfig.templates.path);
-          const docCtx = { ...createDocumentContext([ctx], undefined), perPackage: true, output: 'file' as const };
-          return renderTemplate(templatePath, docCtx, releaseNotesConfig.templates.engine as TemplateEngine | undefined)
-            .content;
-        }
-        if (ctx.enhanced?.releaseNotes) return ctx.enhanced.releaseNotes;
-        return formatVersion(ctx, fmtOpts);
-      };
-
-      const versionedFiles = writeVersionedNotes(contexts, dir, dryRun, nested, renderContent);
+      const versionedFiles = writeVersionedNotes(releaseNotesContexts, dir, dryRun, nested, (ctx) =>
+        renderReleaseNotes(ctx, 'file', releaseNotesConfig, fmtOpts),
+      );
       files.push(...versionedFiles);
     } catch (error) {
       warn(`Failed to write release notes: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
-  const packageNotes: Record<string, string> = {};
+  // Keyed by package, so it keeps the bare header (no includePackageName).
+  const packageNotes = Object.fromEntries(
+    changelogContexts.map((ctx) => [
+      ctx.packageName,
+      formatVersion(withShared(ctx), { firstRelease: releaseNotesConfig?.firstRelease }),
+    ]),
+  );
   const releaseNotesResult: Record<string, string> = {};
-  for (const ctx of contexts) {
-    // packageNotes is already keyed by package, so it keeps the bare header (no includePackageName);
-    // only the first-release intro is threaded in.
-    packageNotes[ctx.packageName] = formatVersion(ctx, { firstRelease: releaseNotesConfig?.firstRelease });
-    if (pipelineOptions?.skipReleaseNotes) {
-      // Caller asked to skip release notes — don't populate the per-package map either,
-      // otherwise the callsite will treat it as "available" content and propagate it.
+  for (const ctx of releaseNotesContexts) {
+    // Under skipReleaseNotes, leave the map empty, or the callsite treats it as available content and propagates it.
+    if (pipelineOptions?.skipReleaseNotes || !releaseNotesConfig) {
       continue;
     }
-    if (ctx.enhanced?.releaseNotes) {
-      releaseNotesResult[ctx.packageName] = ctx.enhanced.releaseNotes;
-    } else if (releaseNotesConfig) {
-      // Populate release notes for the workflow summary even when no LLM releaseNotes task ran.
-      if (releaseNotesConfig.templates?.path) {
-        try {
-          const templatePath = path.resolve(releaseNotesConfig.templates.path);
-          const docCtx = { ...createDocumentContext([ctx], undefined), perPackage: true, output: 'release' as const };
-          const rendered = renderTemplate(
-            templatePath,
-            docCtx,
-            releaseNotesConfig.templates.engine as TemplateEngine | undefined,
-          );
-          releaseNotesResult[ctx.packageName] = rendered.content;
-        } catch (err) {
-          warn(
-            `Failed to render release notes template for ${ctx.packageName}: ${err instanceof Error ? err.message : String(err)}`,
-          );
-          warn(`Release notes preview will not be available for ${ctx.packageName} in the workflow summary`);
-        }
-      } else {
-        info(
-          `No LLM release notes or template output for ${ctx.packageName}, using formatted changelog as release notes preview`,
-        );
-        releaseNotesResult[ctx.packageName] = formatVersion(ctx, { firstRelease: releaseNotesConfig?.firstRelease });
-      }
+    try {
+      releaseNotesResult[ctx.packageName] = renderReleaseNotes(ctx, 'release', releaseNotesConfig, fmtOpts);
+    } catch (err) {
+      warn(
+        `Failed to render release notes for ${ctx.packageName}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      warn(`${ctx.packageName}'s GitHub release body uses the githubRelease.body fallback instead`);
     }
   }
 
@@ -620,26 +802,24 @@ async function writeMonorepoFiles(
   config: Config,
   dryRun: boolean,
   fileName: string,
-  refs: ChangelogRefsMode,
+  render: (contexts: TemplateContext[]) => string,
 ): Promise<string[]> {
   const { detectMonorepo, writeMonorepoChangelogs } = await import('../monorepo/aggregator.js');
   const cwd = process.cwd();
   const detected = detectMonorepo(cwd);
 
-  if (!detected.isMonorepo) return [];
+  if (!detected.isMonorepo) {
+    return [];
+  }
 
-  const monoFiles = writeMonorepoChangelogs(
+  return writeMonorepoChangelogs(
     contexts,
     {
       rootPath: config.monorepo?.rootPath ?? cwd,
       packagesPath: config.monorepo?.packagesPath ?? detected.packagesPath,
-      mode: 'packages',
       fileName,
     },
-    config,
+    render,
     dryRun,
-    refs,
   );
-
-  return monoFiles;
 }

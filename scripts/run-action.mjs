@@ -7,8 +7,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 function normalizeBoolean(value, defaultValue = false) {
-  if (value === undefined || value === '') return defaultValue;
-  return value === 'true';
+  if (value === undefined || value === '') {
+    return defaultValue;
+  }
+  // Case-insensitive, like action.yml's `inputs.x == 'true'` guards.
+  return String(value).toLowerCase() === 'true';
 }
 
 function normalizeString(value) {
@@ -28,11 +31,83 @@ function pushBooleanFlag(args, flag, value, defaultValue = false) {
   }
 }
 
+/**
+ * - `pushes`: `'with-apply'` means only when the `apply` input is set. action.yml's "Resolve push access" step repeats
+ *   this, as it runs before Node is set up.
+ * - `resultFile`: the CLI writes its result to `--output`, because stdout also carries log noise.
+ */
+export const MODES = {
+  release: {
+    buildArgs: buildReleaseArgs,
+    supportsDryRun: true,
+    pushes: true,
+    resultFile: true,
+    writeOutputs: writeReleaseOutputs,
+    buildSummary: (input, result, success) =>
+      buildReleaseSummary(
+        input,
+        normalizeBoolean(input.json) ? parseReleaseOutput(result, normalizeBoolean(input.verbose)) : undefined,
+        success,
+      ),
+  },
+  preview: {
+    buildArgs: buildPreviewArgs,
+    supportsDryRun: true,
+    pushes: false,
+    writeOutputs: writePreviewOutputs,
+  },
+  gate: {
+    buildArgs: buildGateArgs,
+    supportsDryRun: false,
+    pushes: false,
+    resultFile: true,
+    writeOutputs: (input, result) => writeGateOutputs(result, normalizeBoolean(input.verbose)),
+    outputsOnFailure: true,
+    buildSummary: (input, result, success) =>
+      buildGateSummary(input, parseReleaseOutput(result, normalizeBoolean(input.verbose)), success),
+  },
+  'standing-pr-update': {
+    buildArgs: buildStandingPRUpdateArgs,
+    supportsDryRun: false,
+    pushes: true,
+    resultFile: true,
+    writeOutputs: (input, result) => writeStandingPROutputs(result, normalizeBoolean(input.verbose)),
+    outputsOnFailure: true,
+  },
+  'standing-pr-publish': {
+    buildArgs: buildStandingPRPublishArgs,
+    supportsDryRun: false,
+    pushes: true,
+    resultFile: true,
+    writeOutputs: (input, result) => writeStandingPROutputs(result, normalizeBoolean(input.verbose)),
+    outputsOnFailure: true,
+  },
+  backfill: {
+    buildArgs: buildBackfillArgs,
+    supportsDryRun: true,
+    pushes: 'with-apply',
+  },
+  'refresh-after-release': {
+    buildArgs: buildRefreshAfterReleaseArgs,
+    supportsDryRun: false,
+    pushes: true,
+  },
+};
+
+function resolveMode({ mode, dryRun }) {
+  if (!Object.hasOwn(MODES, mode)) {
+    throw new Error(`Invalid mode: ${mode}. Must be one of: ${Object.keys(MODES).join(', ')}`);
+  }
+  if (normalizeBoolean(dryRun) && !MODES[mode].supportsDryRun) {
+    throw new Error(`dry-run is not supported for mode "${mode}"`);
+  }
+  return MODES[mode];
+}
+
 export function buildReleaseArgs(input) {
   const args = ['release'];
 
   pushOptionalArg(args, '--config', input.config);
-  pushOptionalArg(args, '--project-dir', input.projectDir);
   pushOptionalArg(args, '--bump', input.bump);
   pushOptionalArg(args, '--target', input.target);
   pushOptionalArg(args, '--scope', input.scope);
@@ -62,7 +137,6 @@ export function buildPreviewArgs(input) {
   const args = ['preview'];
 
   pushOptionalArg(args, '--config', input.config);
-  pushOptionalArg(args, '--project-dir', input.projectDir);
   pushOptionalArg(args, '--pr', input.pr);
   pushOptionalArg(args, '--repo', input.repo);
   pushOptionalArg(args, '--target', input.previewTarget);
@@ -85,9 +159,9 @@ export function buildStandingPRUpdateArgs(input) {
 
   args.push('--json');
   pushOptionalArg(args, '--config', input.config);
-  pushOptionalArg(args, '--project-dir', input.projectDir);
   pushOptionalArg(args, '--npm-auth', input.npmAuth);
   pushBooleanFlag(args, '--reconcile', input.reconcile);
+  pushBooleanFlag(args, '--ack', input.ack);
   pushBooleanFlag(args, '--verbose', input.verbose);
   pushBooleanFlag(args, '--quiet', input.quiet);
 
@@ -99,11 +173,9 @@ export function buildStandingPRPublishArgs(input) {
 
   args.push('--json');
   pushOptionalArg(args, '--config', input.config);
-  pushOptionalArg(args, '--project-dir', input.projectDir);
   pushOptionalArg(args, '--npm-auth', input.npmAuth);
-  // Dispatch-funnelled publishes (gh workflow run from standing-pr.yml) run on a
-  // workflow_dispatch event with no pull_request payload, so the merged standing PR's
-  // number has to be carried across the dispatch boundary explicitly.
+  // Publishes funnelled through workflow_dispatch have no pull_request payload, so the merged
+  // standing PR's number must be passed explicitly.
   pushOptionalArg(args, '--pr', input.pr);
   pushBooleanFlag(args, '--verbose', input.verbose);
   pushBooleanFlag(args, '--quiet', input.quiet);
@@ -116,7 +188,6 @@ export function buildGateArgs(input) {
 
   args.push('--json');
   pushOptionalArg(args, '--config', input.config);
-  pushOptionalArg(args, '--project-dir', input.projectDir);
   pushOptionalArg(args, '--scope', input.scope);
   pushBooleanFlag(args, '--verbose', input.verbose);
   pushBooleanFlag(args, '--quiet', input.quiet);
@@ -127,7 +198,6 @@ export function buildGateArgs(input) {
 export function buildBackfillArgs(input) {
   const args = ['backfill'];
 
-  // backfill has no --project-dir flag; the runner already spawns the CLI with cwd = projectDir.
   pushOptionalArg(args, '--config', input.config);
   pushOptionalArg(args, '--package', input.backfillPackage);
   pushOptionalArg(args, '--path', input.backfillPath);
@@ -136,7 +206,9 @@ export function buildBackfillArgs(input) {
   pushBooleanFlag(args, '--all', input.backfillAll);
   pushBooleanFlag(args, '--update-releases', input.backfillUpdateReleases);
   pushBooleanFlag(args, '--only-missing', input.backfillOnlyMissing);
-  pushBooleanFlag(args, '--apply', input.backfillApply);
+  if (!normalizeBoolean(input.dryRun)) {
+    pushBooleanFlag(args, '--apply', input.backfillApply);
+  }
 
   return args;
 }
@@ -145,7 +217,6 @@ export function buildRefreshAfterReleaseArgs(input) {
   const args = ['refresh-after-release'];
 
   pushOptionalArg(args, '--config', input.config);
-  pushOptionalArg(args, '--project-dir', input.projectDir);
 
   return args;
 }
@@ -161,7 +232,9 @@ export function writeGateOutputs(stdout, verbose = false) {
 
 export function parseReleaseOutput(stdout, verbose = false) {
   const trimmed = stdout.trim();
-  if (!trimmed) return undefined;
+  if (!trimmed) {
+    return undefined;
+  }
   let parsed;
   try {
     parsed = JSON.parse(trimmed);
@@ -171,18 +244,13 @@ export function parseReleaseOutput(stdout, verbose = false) {
     }
     return undefined;
   }
-  // The CLI wraps every result in the uniform envelope { schemaVersion, status, data, ... }; unwrap
-  // to the data payload so output derivation reads result fields (versionOutput, shouldRelease)
-  // directly. Legacy un-enveloped output is returned as-is for backward compatibility.
   if (parsed && typeof parsed === 'object' && 'schemaVersion' in parsed && 'data' in parsed) {
     return parsed.data;
   }
-  return parsed;
+  return parsed; // legacy un-enveloped output
 }
 
-// Sync-mode version tags on HEAD, straight from git. The release creates them at HEAD, so they
-// survive a stdout-capture hiccup that would empty the parsed JSON — the authoritative fallback for
-// the `tags` output. Per-package tag formats aren't matched here and still rely on the parsed output.
+// Sync-mode tags only; per-package tag formats rely on the parsed output.
 function gitVersionTagsAtHead(cwd) {
   try {
     const out = execFileSync('git', ['tag', '--points-at', 'HEAD'], { cwd, encoding: 'utf8' });
@@ -195,10 +263,6 @@ function gitVersionTagsAtHead(cwd) {
   }
 }
 
-// Pure tag selection, testable without git or GITHUB_OUTPUT. Prefer the parsed release output; only
-// when recovery is allowed (json output was expected but couldn't be parsed — see writeReleaseOutputs)
-// do we fall back to git's authoritative tags so a stdout hiccup can't silently empty `tags`.
-// `recovered` flags that fallback so the caller can surface it.
 export function resolveReleaseTags({ parsedTags, gitTags, allowRecovery }) {
   const parsed = Array.isArray(parsedTags) ? parsedTags : [];
   if (parsed.length > 0 || !allowRecovery) {
@@ -210,7 +274,9 @@ export function resolveReleaseTags({ parsedTags, gitTags, allowRecovery }) {
 
 function setOutput(name, value) {
   const outputPath = process.env.GITHUB_OUTPUT;
-  if (!outputPath) return;
+  if (!outputPath) {
+    return;
+  }
 
   const text = value === undefined ? '' : String(value);
   const delimiter = `releasekit_${randomBytes(8).toString('hex')}`;
@@ -247,6 +313,7 @@ export function parseInputs(env = process.env) {
     scope: normalizeString(env.INPUT_SCOPE),
     branch: normalizeString(env.INPUT_BRANCH),
     npmAuth: normalizeString(env.INPUT_NPM_AUTH) ?? 'auto',
+    npmToken: normalizeString(env.INPUT_NPM_TOKEN),
     skipNotes: env.INPUT_SKIP_NOTES,
     skipPublish: env.INPUT_SKIP_PUBLISH,
     skipGit: env.INPUT_SKIP_GIT,
@@ -254,6 +321,7 @@ export function parseInputs(env = process.env) {
     skipVerification: env.INPUT_SKIP_VERIFICATION,
 
     reconcile: env.INPUT_RECONCILE,
+    ack: env.INPUT_ACK,
     pr: normalizeString(env.INPUT_PR),
     repo: normalizeString(env.INPUT_REPO),
     previewPrerelease: normalizeString(env.INPUT_PREVIEW_PRERELEASE),
@@ -271,78 +339,33 @@ export function parseInputs(env = process.env) {
     backfillApply: env.INPUT_APPLY,
   };
 
-  const validModes = [
-    'release',
-    'preview',
-    'gate',
-    'standing-pr-update',
-    'standing-pr-publish',
-    'backfill',
-    'refresh-after-release',
-  ];
-  if (!validModes.includes(input.mode)) {
-    throw new Error(`Invalid mode: ${input.mode}. Must be one of: ${validModes.join(', ')}`);
-  }
+  resolveMode(input);
 
   return input;
 }
 
 export async function runAction(input, options = {}) {
-  const mode = input.mode;
-  const validModes = [
-    'release',
-    'preview',
-    'gate',
-    'standing-pr-update',
-    'standing-pr-publish',
-    'backfill',
-    'refresh-after-release',
-  ];
-  if (!validModes.includes(mode)) {
-    throw new Error(`Invalid mode: ${mode}. Expected one of: ${validModes.join(', ')}.`);
-  }
+  const { mode } = input;
+  const { buildArgs, resultFile } = resolveMode(input);
 
   const cliPath =
     options.cliPath ??
     path.resolve(fileURLToPath(import.meta.url), '..', '..', 'packages', 'release', 'dist', 'cli.js');
 
-  const argBuilders = {
-    release: buildReleaseArgs,
-    gate: buildGateArgs,
-    'standing-pr-update': buildStandingPRUpdateArgs,
-    'standing-pr-publish': buildStandingPRPublishArgs,
-    backfill: buildBackfillArgs,
-    preview: buildPreviewArgs,
-    'refresh-after-release': buildRefreshAfterReleaseArgs,
-  };
-  // `mode` is validated against validModes above, and every entry has a key here.
-  const args = argBuilders[mode](input);
+  const args = buildArgs(input);
 
-  // Capture the JSON-result modes' structured output via a temp file (--output) instead of scraping
-  // stdout, which subprocess/log noise can corrupt — a single stray byte breaks JSON.parse. The CLI
-  // writes the result JSON to this file; we read it back after the run (see the `close` handler).
-  const OUTPUT_MODES = new Set(['release', 'gate', 'standing-pr-update', 'standing-pr-publish']);
   let outputFile;
   let outputDir;
-  if (OUTPUT_MODES.has(mode)) {
+  if (resultFile) {
     outputDir = fs.mkdtempSync(path.join(os.tmpdir(), 'releasekit-action-'));
     outputFile = path.join(outputDir, 'result.json');
     args.push('--output', outputFile);
   }
 
-  const projectDir = input.projectDir || '.';
   const actionDir = fileURLToPath(import.meta.url).replace(/[/\\]scripts[/\\]run-action.mjs$/, '');
+  // The CLI runs in the project folder, so the arg builders don't pass --project-dir.
+  const resolvedProjectDir = path.resolve(input.projectDir || '.');
 
-  let resolvedProjectDir;
-  if (path.isAbsolute(projectDir)) {
-    resolvedProjectDir = projectDir;
-  } else if (projectDir === '.') {
-    resolvedProjectDir = process.cwd();
-  } else {
-    resolvedProjectDir = path.resolve(process.cwd(), projectDir);
-  }
-
-  // Validate project directory exists and is a directory
   try {
     const stats = fs.statSync(resolvedProjectDir);
     if (!stats.isDirectory()) {
@@ -418,12 +441,13 @@ export async function runAction(input, options = {}) {
   for (const k of Object.keys(spawnEnv).filter((k) => k.startsWith('INPUT_'))) {
     delete spawnEnv[k];
   }
+  // Only when set, so an unset input doesn't blank the job's NPM_TOKEN.
+  if (input.npmToken) {
+    spawnEnv.NPM_TOKEN = input.npmToken;
+  }
 
-  // Stream child stdout/stderr live to the parent process so progress is visible in
-  // CI logs as it happens, while also collecting both into buffers for downstream
-  // parsing (--json output, summary generation, etc.). Using spawnSync here would
-  // buffer everything until the child exits, which masks where long-running steps
-  // (publish, verify) actually are.
+  // Not spawnSync: it buffers output until the child exits, hiding where long-running steps
+  // (publish, verify) are in CI logs.
   return new Promise((resolve, reject) => {
     const child = spawn('node', [cliPath, ...args], {
       env: spawnEnv,
@@ -454,7 +478,6 @@ export async function runAction(input, options = {}) {
     });
 
     child.on('close', (status, signal) => {
-      // Prefer the --output file (reliable) over captured stdout for the structured result.
       let outputJson = '';
       if (outputFile) {
         try {
@@ -488,10 +511,9 @@ function writeReleaseOutputs(input, stdout) {
   const versionOutput = parsed?.versionOutput ? JSON.stringify(parsed.versionOutput) : '';
   setOutput('version-output', versionOutput);
 
-  // Recover `tags` from git only when json output was expected but did not parse — a stdout hiccup
-  // must not silently empty it. Never when json mode is off (no parse was attempted, so an empty
-  // `tags` is intentional), on a dry run (nothing tagged), or with --skip-git (a version tag on HEAD
-  // would be the *previous* release's, not this run's).
+  // A stdout hiccup that breaks the parse mustn't silently empty `tags`, so recover them from git.
+  // Not with json mode off (an empty `tags` is intentional), on a dry run (nothing tagged), or with
+  // --skip-git (a version tag on HEAD would be the *previous* release's).
   const allowRecovery =
     jsonMode && parsed === undefined && !normalizeBoolean(input.dryRun) && !normalizeBoolean(input.skipGit);
   const parsedTags = parsed?.versionOutput?.tags;
@@ -520,7 +542,9 @@ export function writeStandingPROutputs(stdout, verbose = false) {
 
 export function writeSummary(markdown) {
   const summaryPath = process.env.GITHUB_STEP_SUMMARY;
-  if (!summaryPath) return;
+  if (!summaryPath) {
+    return;
+  }
   try {
     fs.appendFileSync(summaryPath, markdown);
   } catch (err) {
@@ -551,11 +575,21 @@ export function buildReleaseSummary(input, parsed, success) {
   }
 
   const settings = [];
-  if (input.bump) settings.push(`| Bump | \`${input.bump}\` |`);
-  if (input.target) settings.push(`| Target | \`${input.target}\` |`);
-  if (input.scope) settings.push(`| Scope | \`${input.scope}\` |`);
-  if (input.prerelease) settings.push(`| Prerelease | \`${input.prerelease}\` |`);
-  if (normalizeBoolean(input.stable)) settings.push(`| Stable | Yes |`);
+  if (input.bump) {
+    settings.push(`| Bump | \`${input.bump}\` |`);
+  }
+  if (input.target) {
+    settings.push(`| Target | \`${input.target}\` |`);
+  }
+  if (input.scope) {
+    settings.push(`| Scope | \`${input.scope}\` |`);
+  }
+  if (input.prerelease) {
+    settings.push(`| Prerelease | \`${input.prerelease}\` |`);
+  }
+  if (normalizeBoolean(input.stable)) {
+    settings.push(`| Stable | Yes |`);
+  }
 
   if (settings.length > 0) {
     lines.push('| Setting | Value |');
@@ -595,7 +629,6 @@ export function buildReleaseSummary(input, parsed, success) {
 export function buildGateSummary(_input, parsed, success) {
   const lines = [];
 
-  // Show error banner if the gate step itself failed (not just shouldRelease=false)
   if (!success) {
     lines.push('## :x: Gate Failed');
     lines.push('');
@@ -616,9 +649,15 @@ export function buildGateSummary(_input, parsed, success) {
   lines.push(`| Check | Result |`);
   lines.push(`|-------|--------|`);
   lines.push(`| Should release | ${icon} ${shouldRelease ? 'Yes' : 'No'} |`);
-  if (parsed?.bump) lines.push(`| Bump | \`${parsed.bump}\` |`);
-  if (parsed?.scope) lines.push(`| Scope | \`${parsed.scope}\` |`);
-  if (parsed?.target) lines.push(`| Target | \`${parsed.target}\` |`);
+  if (parsed?.bump) {
+    lines.push(`| Bump | \`${parsed.bump}\` |`);
+  }
+  if (parsed?.scope) {
+    lines.push(`| Scope | \`${parsed.scope}\` |`);
+  }
+  if (parsed?.target) {
+    lines.push(`| Target | \`${parsed.target}\` |`);
+  }
   lines.push('');
 
   if (parsed?.blocked) {
@@ -646,49 +685,21 @@ async function main() {
   const input = parseInputs();
   const result = await runAction(input);
   const success = result.status === 0;
-  const verbose = normalizeBoolean(input.verbose);
+  const { writeOutputs, outputsOnFailure, buildSummary } = MODES[result.mode];
 
-  // The structured result comes from the --output file for the JSON-result modes (reliable), falling
-  // back to captured stdout for the rest (preview) and if the file is missing.
   const structured = result.outputJson || (result.stdout ?? '');
 
-  // parsed is used for release/preview output; gateParsed is parsed separately for gate output
-  const parsed = normalizeBoolean(input.json) ? parseReleaseOutput(structured, verbose) : undefined;
-
   // Write summary BEFORE setFailure (which calls process.exit)
-  if (normalizeBoolean(input.summary, true)) {
-    if (result.mode === 'release') {
-      writeSummary(buildReleaseSummary(input, parsed, success));
-    } else if (result.mode === 'gate') {
-      const gateParsed = parseReleaseOutput(structured, verbose);
-      writeSummary(buildGateSummary(input, gateParsed, success));
-    }
+  if (buildSummary && normalizeBoolean(input.summary, true)) {
+    writeSummary(buildSummary(input, structured, success));
   }
 
-  // Write outputs. Child stdout/stderr were already streamed live during runAction,
-  // so we don't re-emit them here — the buffers in `result` are only used for parsing.
+  writeCoreOutputs(result.mode, success);
+  if (success || outputsOnFailure) {
+    writeOutputs?.(input, structured);
+  }
   if (!success) {
-    writeCoreOutputs(result.mode, false);
-    if (result.mode === 'gate') {
-      writeGateOutputs(structured, verbose);
-    } else if (result.mode === 'standing-pr-update' || result.mode === 'standing-pr-publish') {
-      writeStandingPROutputs(structured, verbose);
-    }
     setFailure(`ReleaseKit ${result.mode} failed with exit code ${result.status ?? 1}`);
-  }
-
-  writeCoreOutputs(result.mode, true);
-
-  if (result.mode === 'release') {
-    writeReleaseOutputs(input, structured);
-  } else if (result.mode === 'gate') {
-    writeGateOutputs(structured, verbose);
-  } else if (result.mode === 'standing-pr-update' || result.mode === 'standing-pr-publish') {
-    writeStandingPROutputs(structured, verbose);
-  } else if (result.mode === 'backfill' || result.mode === 'refresh-after-release') {
-    // These stream their own progress and expose only the core success/mode outputs.
-  } else {
-    writePreviewOutputs(input, result.stdout ?? '');
   }
 }
 

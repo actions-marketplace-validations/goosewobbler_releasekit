@@ -1,68 +1,44 @@
-{%- comment -%}
-Release notes template.
-Categories are pre-ordered by the pipeline (New → Fixed → Changed → Removed → Documentation → Developer).
-Developer entries use bolded subcategory labels.
-{%- endcomment -%}
 {%- for version in versions %}
 {%- unless perPackage %}
 
 ## `{{ version.packageName }}` @ {{ version.version }}
 {%- endunless %}
-{%- comment -%}`isFirstRelease` is true when the package has no prior version — lead with a debut line.{%- endcomment -%}
 {%- if version.isFirstRelease %}
 
 _First release of `{{ version.packageName }}`._
 {%- endif %}
+{%- for section in version.sections %}
+{%- if section.label == "Added" %}{% assign heading = "New" %}{% else %}{% assign heading = section.label %}{% endif %}
 
-{%- if version.enhanced.categories %}
-{%- for cat in version.enhanced.categories %}
-{%- if cat.entries.size > 0 %}
+### {{ heading }}:
+{%- for entry in section.entries %}
+{{ entry.line }}
+{%- endfor %}
+{%- endfor %}
+{%- if version.shared.size > 0 %}
 
-### {{ cat.name }}:
-{%- for entry in cat.entries %}
-{%- if entry.scope %}
-- **{{ entry.scope }}**: {{ entry.description }}{% if entry.issueIds %} ({{ entry.issueIds | join: ", " }}){% endif %}
-{%- else %}
-- {{ entry.description }}{% if entry.issueIds %} ({{ entry.issueIds | join: ", " }}){% endif %}
-{%- endif %}
+### Project-wide changes:
+{%- for section in version.shared %}
+{%- if section.label == "Added" %}{% assign heading = "New" %}{% else %}{% assign heading = section.label %}{% endif %}
+
+#### {{ heading }}:
+{%- for entry in section.entries %}
+{{ entry.line }}
+{%- endfor %}
 {%- endfor %}
 {%- endif %}
-{%- endfor %}
-{%- else %}
-{%- comment -%}Fallback: no LLM categories, use conventional commit types{%- endcomment -%}
-{%- assign added = version.entries | where: "type", "added" %}
-{%- assign fixed = version.entries | where: "type", "fixed" %}
-{%- assign changed = version.entries | where: "type", "changed" %}
-{%- assign removed = version.entries | where: "type", "removed" %}
-{%- if added.size > 0 %}
+{%- for pkg in version.bundled %}
 
-### New:
-{%- for entry in added %}
-- {% if entry.scope %}**{{ entry.scope }}**: {% endif %}{{ entry.description }}{% if entry.issueIds %} ({{ entry.issueIds | join: ", " }}){% endif %}
-{%- endfor %}
-{%- endif %}
-{%- if fixed.size > 0 %}
+### {{ pkg.packageName }} {% if pkg.firstVersion %}{{ pkg.firstVersion }} → {% endif %}{{ pkg.version }}:
+{%- for section in pkg.sections %}
+{%- if section.label == "Added" %}{% assign heading = "New" %}{% else %}{% assign heading = section.label %}{% endif %}
 
-### Fixed:
-{%- for entry in fixed %}
-- {% if entry.scope %}**{{ entry.scope }}**: {% endif %}{{ entry.description }}{% if entry.issueIds %} ({{ entry.issueIds | join: ", " }}){% endif %}
+#### {{ heading }}:
+{%- for entry in section.entries %}
+{{ entry.line }}
 {%- endfor %}
-{%- endif %}
-{%- if changed.size > 0 %}
-
-### Changed:
-{%- for entry in changed %}
-- {% if entry.scope %}**{{ entry.scope }}**: {% endif %}{{ entry.description }}{% if entry.issueIds %} ({{ entry.issueIds | join: ", " }}){% endif %}
 {%- endfor %}
-{%- endif %}
-{%- if removed.size > 0 %}
-
-### Removed:
-{%- for entry in removed %}
-- {% if entry.scope %}**{{ entry.scope }}**: {% endif %}{{ entry.description }}{% if entry.issueIds %} ({{ entry.issueIds | join: ", " }}){% endif %}
 {%- endfor %}
-{%- endif %}
-{%- endif %}
 {%- if version.compareUrl %}
 
 **Full Changelog**: {{ version.compareUrl }}

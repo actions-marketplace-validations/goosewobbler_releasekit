@@ -2,16 +2,28 @@ import * as fs from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('node:fs');
+vi.mock('@releasekit/config', () => ({
+  findConfigFile: vi.fn(),
+  loadConfig: vi.fn(),
+}));
 vi.mock('@releasekit/core');
 vi.mock('@releasekit/notes', () => ({
   detectMonorepo: vi.fn(),
+}));
+vi.mock('@releasekit/version', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@releasekit/version')>()),
+  initVersionRecord: vi
+    .fn()
+    .mockResolvedValue({ written: [], skipped: [], settings: [], differences: [], lockstep: false }),
 }));
 vi.mock('../../src/commands/labels-command.js', () => ({
   runLabelsSync: vi.fn(),
 }));
 
+import { findConfigFile } from '@releasekit/config';
 import { EXIT_CODES, info } from '@releasekit/core';
 import { detectMonorepo } from '@releasekit/notes';
+import { initVersionRecord } from '@releasekit/version';
 import { createInitCommand } from '../../src/commands/init-command.js';
 import { runLabelsSync } from '../../src/commands/labels-command.js';
 
@@ -26,7 +38,7 @@ describe('createInitCommand', () => {
 
   describe('monorepo detection', () => {
     it('should write mode: root for a single-package repo', async () => {
-      vi.mocked(fs.existsSync).mockReturnValue(false);
+      vi.mocked(findConfigFile).mockReturnValue(undefined);
       vi.mocked(fs.readFileSync).mockReturnValue('{"name":"my-pkg"}' as never);
       vi.mocked(fs.writeFileSync).mockImplementation(() => undefined);
       vi.mocked(detectMonorepo).mockReturnValue({ isMonorepo: false, packagesPath: '' });
@@ -38,7 +50,7 @@ describe('createInitCommand', () => {
     });
 
     it('should write mode: packages for a monorepo', async () => {
-      vi.mocked(fs.existsSync).mockReturnValue(false);
+      vi.mocked(findConfigFile).mockReturnValue(undefined);
       vi.mocked(fs.readFileSync).mockReturnValue('{"name":"my-pkg"}' as never);
       vi.mocked(fs.writeFileSync).mockImplementation(() => undefined);
       vi.mocked(detectMonorepo).mockReturnValue({ isMonorepo: true, packagesPath: 'packages' });
@@ -50,7 +62,7 @@ describe('createInitCommand', () => {
     });
 
     it('should write mode: root when detection throws', async () => {
-      vi.mocked(fs.existsSync).mockReturnValue(false);
+      vi.mocked(findConfigFile).mockReturnValue(undefined);
       vi.mocked(fs.readFileSync).mockReturnValue('{"name":"my-pkg"}' as never);
       vi.mocked(fs.writeFileSync).mockImplementation(() => undefined);
       vi.mocked(detectMonorepo).mockImplementation(() => {
@@ -66,7 +78,7 @@ describe('createInitCommand', () => {
 
   describe('npm access', () => {
     it('should include access: public for a scoped package', async () => {
-      vi.mocked(fs.existsSync).mockReturnValue(false);
+      vi.mocked(findConfigFile).mockReturnValue(undefined);
       vi.mocked(fs.readFileSync).mockReturnValue('{"name":"@scope/my-pkg"}' as never);
       vi.mocked(fs.writeFileSync).mockImplementation(() => undefined);
       vi.mocked(detectMonorepo).mockReturnValue({ isMonorepo: false, packagesPath: '' });
@@ -78,7 +90,7 @@ describe('createInitCommand', () => {
     });
 
     it('should omit access for an unscoped package', async () => {
-      vi.mocked(fs.existsSync).mockReturnValue(false);
+      vi.mocked(findConfigFile).mockReturnValue(undefined);
       vi.mocked(fs.readFileSync).mockReturnValue('{"name":"my-pkg"}' as never);
       vi.mocked(fs.writeFileSync).mockImplementation(() => undefined);
       vi.mocked(detectMonorepo).mockReturnValue({ isMonorepo: false, packagesPath: '' });
@@ -90,7 +102,7 @@ describe('createInitCommand', () => {
     });
 
     it('should omit access when package.json is unreadable', async () => {
-      vi.mocked(fs.existsSync).mockReturnValue(false);
+      vi.mocked(findConfigFile).mockReturnValue(undefined);
       vi.mocked(fs.readFileSync).mockImplementation(() => {
         throw new Error('ENOENT');
       });
@@ -105,19 +117,28 @@ describe('createInitCommand', () => {
   });
 
   describe('existing config', () => {
-    it('should exit with an error when config already exists and --force is not set', () => {
-      vi.mocked(fs.existsSync).mockReturnValue(true);
+    it('should keep the config and still write the record when --force is not set', async () => {
+      vi.mocked(findConfigFile).mockReturnValue('/repo/releasekit.config.json');
+
+      await parseInit();
+
+      expect(vi.mocked(fs.writeFileSync)).not.toHaveBeenCalled();
+      expect(vi.mocked(initVersionRecord)).toHaveBeenCalled();
+    });
+
+    it('should exit with an error when the record cannot be written', async () => {
+      vi.mocked(findConfigFile).mockReturnValue('/repo/releasekit.config.json');
+      vi.mocked(initVersionRecord).mockRejectedValueOnce(new Error('ambiguous'));
       const mockExit = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
 
-      createInitCommand().parse(['node', 'init']);
+      await parseInit();
 
       expect(mockExit).toHaveBeenCalledWith(EXIT_CODES.GENERAL_ERROR);
-      expect(vi.mocked(fs.writeFileSync)).not.toHaveBeenCalled();
       mockExit.mockRestore();
     });
 
     it('should overwrite when --force is set', async () => {
-      vi.mocked(fs.existsSync).mockReturnValue(true);
+      vi.mocked(findConfigFile).mockReturnValue('/repo/releasekit.config.json');
       vi.mocked(fs.readFileSync).mockReturnValue('{"name":"my-pkg"}' as never);
       vi.mocked(fs.writeFileSync).mockImplementation(() => undefined);
       vi.mocked(detectMonorepo).mockReturnValue({ isMonorepo: false, packagesPath: '' });
@@ -130,7 +151,7 @@ describe('createInitCommand', () => {
 
   describe('next steps', () => {
     it('should print a next-steps epilogue mentioning labels sync', async () => {
-      vi.mocked(fs.existsSync).mockReturnValue(false);
+      vi.mocked(findConfigFile).mockReturnValue(undefined);
       vi.mocked(fs.readFileSync).mockReturnValue('{"name":"my-pkg"}' as never);
       vi.mocked(fs.writeFileSync).mockImplementation(() => undefined);
       vi.mocked(detectMonorepo).mockReturnValue({ isMonorepo: false, packagesPath: '' });
@@ -147,7 +168,7 @@ describe('createInitCommand', () => {
     });
 
     it('should run labels sync when --labels is passed', async () => {
-      vi.mocked(fs.existsSync).mockReturnValue(false);
+      vi.mocked(findConfigFile).mockReturnValue(undefined);
       vi.mocked(fs.readFileSync).mockReturnValue('{"name":"my-pkg"}' as never);
       vi.mocked(fs.writeFileSync).mockImplementation(() => undefined);
       vi.mocked(detectMonorepo).mockReturnValue({ isMonorepo: false, packagesPath: '' });
@@ -159,7 +180,7 @@ describe('createInitCommand', () => {
     });
 
     it('should fall back to the epilogue when --labels sync fails', async () => {
-      vi.mocked(fs.existsSync).mockReturnValue(false);
+      vi.mocked(findConfigFile).mockReturnValue(undefined);
       vi.mocked(fs.readFileSync).mockReturnValue('{"name":"my-pkg"}' as never);
       vi.mocked(fs.writeFileSync).mockImplementation(() => undefined);
       vi.mocked(detectMonorepo).mockReturnValue({ isMonorepo: false, packagesPath: '' });

@@ -5,7 +5,10 @@ export default mergeConfig(
   baseConfig,
   defineConfig({
     test: {
-      include: ['test/**/*.spec.ts'],
+      include: ['**/*.spec.ts'],
+      coverage: {
+        thresholds: { lines: 95, functions: 92, branches: 92, statements: 95 },
+      },
     },
   }),
 );

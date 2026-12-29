@@ -26,7 +26,6 @@ describe('GitConfigSchema', () => {
     const result = GitConfigSchema.parse({});
     expect(result).toEqual({
       remote: 'origin',
-      branch: 'main',
       pushMethod: 'auto',
     });
   });
@@ -65,13 +64,12 @@ describe('MonorepoConfigSchema', () => {
 describe('VersionConfigSchema', () => {
   it('should apply defaults', () => {
     const result = VersionConfigSchema.parse({});
-    expect(result.tagTemplate).toBe('${prefix}${version}');
+    expect(result.tagTemplate).toBeUndefined();
     expect(result.packageSpecificTags).toBe(false);
-    expect(result.preset).toBe('conventional');
+    expect(result.preset).toBe('conventionalcommits');
     expect(result.sync).toBe(true);
     expect(result.packages).toEqual([]);
-    expect(result.mismatchStrategy).toBe('warn');
-    expect(result.versionPrefix).toBe('');
+    expect(result.versionPrefix).toBe('v');
     expect(result.zeroMajor).toBe('spec');
   });
 
@@ -84,13 +82,13 @@ describe('VersionConfigSchema', () => {
     expect(() => VersionConfigSchema.parse({ zeroMajor: 'always' })).toThrow();
   });
 
-  it('should accept a baselineTagTemplate that contains ${version}', () => {
-    const result = VersionConfigSchema.parse({ baselineTagTemplate: 'release/${' + 'prefix}${' + 'version}' });
-    expect(result.baselineTagTemplate).toBe('release/${' + 'prefix}${' + 'version}');
-  });
-
-  it('should reject a baselineTagTemplate without ${version}', () => {
-    expect(() => VersionConfigSchema.parse({ baselineTagTemplate: 'release/v' })).toThrow(/\$\{version\}/);
+  it('should accept packageSpecificTags with no tagTemplate or one containing a package-name variable', () => {
+    expect(() => VersionConfigSchema.parse({ packageSpecificTags: true })).not.toThrow();
+    for (const variable of ['packageName', 'fullPackageName', 'unscopedPackageName']) {
+      expect(() =>
+        VersionConfigSchema.parse({ packageSpecificTags: true, tagTemplate: `\${${variable}}-\${version}` }),
+      ).not.toThrow();
+    }
   });
 
   it('should accept cargo config', () => {
@@ -177,7 +175,7 @@ describe('NpmConfigSchema', () => {
 describe('CargoPublishConfigSchema', () => {
   it('should apply defaults', () => {
     const result = CargoPublishConfigSchema.parse({});
-    // Detection enables, config opts out: crates.io publishing defaults on.
+    // Detection enables, config opts out.
     expect(result.enabled).toBe(true);
     expect(result.noVerify).toBe(false);
     expect(result.publishOrder).toEqual([]);
@@ -338,11 +336,8 @@ describe('LLMConfigSchema', () => {
     expect(result.model).toBe('gpt-4');
   });
 
-  it('should require a non-empty model for every provider (releasekit ships no default)', () => {
-    expect(() => LLMConfigSchema.parse({ provider: 'anthropic' })).toThrow();
-    expect(() => LLMConfigSchema.parse({ provider: 'openai' })).toThrow();
-    expect(() => LLMConfigSchema.parse({ provider: 'ollama' })).toThrow();
-    // An empty string must not slip through z.string().
+  it('should leave a missing model to the run that uses the LLM, but reject an empty one', () => {
+    expect(LLMConfigSchema.parse({ provider: 'ollama' }).model).toBeUndefined();
     expect(() => LLMConfigSchema.parse({ provider: 'openai', model: '' })).toThrow(/non-empty/);
   });
 
@@ -485,6 +480,28 @@ describe('NotesConfigSchema', () => {
       './templates/release.liquid',
     );
   });
+
+  it('should enable both contributor outputs with their defaults for an empty block', () => {
+    const result = NotesConfigSchema.parse({ releaseNotes: { contributors: {} } });
+
+    expect(result.releaseNotes).toMatchObject({
+      contributors: {
+        thanks: { text: ', thank you ${author}' },
+        list: { title: 'Contributors' },
+        exclude: [],
+      },
+    });
+  });
+
+  it('should allow contributor thanks and list to be disabled independently', () => {
+    const result = NotesConfigSchema.parse({
+      releaseNotes: { contributors: { thanks: false, list: false, exclude: ['dependabot*'] } },
+    });
+
+    expect(result.releaseNotes).toMatchObject({
+      contributors: { thanks: false, list: false, exclude: ['dependabot*'] },
+    });
+  });
 });
 
 describe('CIConfigSchema', () => {
@@ -492,7 +509,7 @@ describe('CIConfigSchema', () => {
     const result = CIConfigSchema.parse({});
     expect(result.releaseStrategy).toBe('direct');
     expect(result.releaseTrigger).toBe('label');
-    expect(result.prPreview).toEqual({ enabled: true, refreshAfterRelease: false });
+    expect(result.prPreview).toEqual({ enabled: true, markStaleAfterRelease: false });
     expect(result.labels).toEqual({
       graduate: 'release:graduate',
       graduatePackagePrefix: 'graduate:',
@@ -514,7 +531,7 @@ describe('CIConfigSchema', () => {
       prPreview: false,
     });
     expect(result.releaseStrategy).toBe('direct');
-    expect(result.prPreview).toEqual({ enabled: false, refreshAfterRelease: false });
+    expect(result.prPreview).toEqual({ enabled: false, markStaleAfterRelease: false });
   });
 
   it('should accept all releaseStrategy values', () => {
@@ -526,35 +543,35 @@ describe('CIConfigSchema', () => {
   it('should normalize prPreview: true to the canonical object', () => {
     expect(CIConfigSchema.parse({ prPreview: true }).prPreview).toEqual({
       enabled: true,
-      refreshAfterRelease: false,
+      markStaleAfterRelease: false,
     });
   });
 
   it('should normalize prPreview: false to the canonical object (shorthand kept)', () => {
     expect(CIConfigSchema.parse({ prPreview: false }).prPreview).toEqual({
       enabled: false,
-      refreshAfterRelease: false,
+      markStaleAfterRelease: false,
     });
   });
 
   it('should default an empty prPreview object to enabled with refresh off', () => {
     expect(CIConfigSchema.parse({ prPreview: {} }).prPreview).toEqual({
       enabled: true,
-      refreshAfterRelease: false,
+      markStaleAfterRelease: false,
     });
   });
 
-  it('should honor prPreview.refreshAfterRelease in the object form', () => {
-    expect(CIConfigSchema.parse({ prPreview: { refreshAfterRelease: true } }).prPreview).toEqual({
+  it('should honor prPreview.markStaleAfterRelease in the object form', () => {
+    expect(CIConfigSchema.parse({ prPreview: { markStaleAfterRelease: true } }).prPreview).toEqual({
       enabled: true,
-      refreshAfterRelease: true,
+      markStaleAfterRelease: true,
     });
   });
 
   it('should allow disabling previews while the object form is used', () => {
     expect(CIConfigSchema.parse({ prPreview: { enabled: false } }).prPreview).toEqual({
       enabled: false,
-      refreshAfterRelease: false,
+      markStaleAfterRelease: false,
     });
   });
 
@@ -641,7 +658,7 @@ describe('CIConfigSchema', () => {
   it('should apply standingPr defaults when provided as empty object', () => {
     const result = CIConfigSchema.parse({ standingPr: {} });
     expect(result.standingPr?.branch).toBe('release/next');
-    // No schema default — the title default is strategy-dependent, resolved at use site
+    // No schema default - the title default is strategy-dependent, resolved at use site
     expect(result.standingPr?.title).toBeUndefined();
     expect(result.standingPr?.labels).toEqual(['release']);
     expect(result.standingPr?.deleteBranchOnMerge).toBe(true);
@@ -690,17 +707,17 @@ describe('ReleaseKitConfigSchema', () => {
     const result = ReleaseKitConfigSchema.parse({
       git: { remote: 'origin' },
       monorepo: { rootPath: 'CHANGELOG.md' },
-      version: { preset: 'conventional' },
+      version: { preset: 'angular' },
       publish: { npm: { enabled: true } },
       notes: { changelog: { mode: 'packages' } },
       ci: { prPreview: true },
     });
     expect(result.git?.remote).toBe('origin');
     expect(result.monorepo?.rootPath).toBe('CHANGELOG.md');
-    expect(result.version?.preset).toBe('conventional');
+    expect(result.version?.preset).toBe('angular');
     expect(result.publish?.npm.enabled).toBe(true);
     expect(result.notes?.changelog).toMatchObject({ mode: 'packages' });
-    expect(result.ci?.prPreview).toEqual({ enabled: true, refreshAfterRelease: false });
+    expect(result.ci?.prPreview).toEqual({ enabled: true, markStaleAfterRelease: false });
   });
 
   it('should reject invalid nested values', () => {

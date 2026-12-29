@@ -1,33 +1,35 @@
 import * as fs from 'node:fs';
 import type { VersionOutput } from '@releasekit/core';
 import { info, warn } from '@releasekit/core';
-import type { Forge } from '@releasekit/forge';
-import type { PipelineError } from '@releasekit/publish';
-import { findPreviewComment, postOrUpdateComment } from '../github.js';
+import { type Forge, type ForgeComment, isBotComment } from '@releasekit/forge';
+import { BasePublishError, type PipelineError, PublishErrorCode } from '@releasekit/publish';
+import { postOrUpdateComment } from '../github.js';
+import { findTrustedComment, type TrustedCommentLookup } from '../trusted-comment.js';
 import {
   FAILURE_MARKER,
   type FailureReportMode,
   parseFailureReportData,
   parseFailureReportStatus,
+  type RefusalReportInput,
   renderFailureReport,
+  renderRefusalReport,
   renderResolvedReport,
 } from './failure-report.js';
 
 export interface PostFailureReportContext {
   forge: Forge;
   mode: FailureReportMode;
-  /** PR to comment on. Omit for manual dispatch with no PR — the report goes to the step summary. */
+  /** Omitted with no PR (manual dispatch): the report goes to the step summary. */
   prNumber?: number;
   standingPrNumber?: number;
-  /** Whether the `release:retry` label flow is wired — makes it the primary hint. */
   retryLabelAvailable?: boolean;
 }
 
-/**
- * Post (or update) the partial-publish failure report. When a PR number is available the report
- * is a marker-keyed comment (idempotent — a repeat failure updates the same comment). With no PR
- * (manual dispatch) it is appended to the workflow step summary at `$GITHUB_STEP_SUMMARY`.
- */
+/** A release tag already on the remote at another commit: a retry fails the same way. */
+function isTagCollision(err: PipelineError): boolean {
+  return err.cause instanceof BasePublishError && err.cause.code === PublishErrorCode.GIT_TAG_EXISTS;
+}
+
 export async function postFailureReport(
   ctx: PostFailureReportContext,
   versionOutput: VersionOutput,
@@ -42,6 +44,7 @@ export async function postFailureReport(
       mode: ctx.mode,
       standingPrNumber: ctx.standingPrNumber,
       retryLabelAvailable: ctx.retryLabelAvailable,
+      alreadyReleased: isTagCollision(error),
     },
   });
 
@@ -59,18 +62,38 @@ export async function postFailureReport(
 }
 
 /**
- * On a successful publish, flip any existing failure report for this release to resolved. This
- * also clears the supersede warning on the next standing PR / preview. No-op when no report
- * exists. Safe to call unconditionally after a successful publish.
+ * Finds a report only on the standing PR or a draft issue: a direct release's report sits on a PR a human opened, so
+ * the opener can't vouch for it.
  */
+function findFailureReport(forge: Forge, prNumber: number): Promise<TrustedCommentLookup> {
+  return findTrustedComment(forge, prNumber, FAILURE_MARKER, 'publish-failure report');
+}
+
+export async function postRefusalReport(forge: Forge, input: RefusalReportInput): Promise<void> {
+  try {
+    // A report from an earlier publish attempt holds the real ledger, which a refused retry must not replace.
+    const { comment: existing } = await findFailureReport(forge, input.prNumber);
+    if (existing && !parseFailureReportData(existing.body)?.refused) {
+      warn(`Kept the publish-failure report from an earlier attempt on PR #${input.prNumber}`);
+      return;
+    }
+    await postOrUpdateComment(forge, input.prNumber, renderRefusalReport(input), FAILURE_MARKER);
+    info(`Posted publish-refusal report on PR #${input.prNumber}`);
+  } catch (err) {
+    warn(`Failed to post publish-refusal report: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 export async function resolveFailureReportIfPresent(
   forge: Forge,
   prNumber: number,
   versionOutput: VersionOutput,
 ): Promise<void> {
   try {
-    const existing = await findPreviewComment(forge, prNumber, FAILURE_MARKER);
-    if (existing === null) return;
+    const existing = await forge.findComment(prNumber, FAILURE_MARKER);
+    if (existing === null || !isBotComment(existing)) {
+      return;
+    }
     await postOrUpdateComment(forge, prNumber, renderResolvedReport(versionOutput), FAILURE_MARKER);
     info(`Marked publish-failure report on PR #${prNumber} as resolved`);
   } catch (err) {
@@ -78,7 +101,6 @@ export async function resolveFailureReportIfPresent(
   }
 }
 
-/** Append a block to the GitHub Actions step summary file, when configured. */
 export function writeStepSummary(body: string): void {
   const summaryPath = process.env.GITHUB_STEP_SUMMARY;
   if (!summaryPath) {
@@ -94,46 +116,48 @@ export function writeStepSummary(body: string): void {
 }
 
 export interface UnresolvedFailure {
-  /** Release label of the partially-published prior release, e.g. `v0.24.0`. */
   previousLabel: string;
   published: number;
   total: number;
-  /** PR number carrying the failure report (the retry surface). */
+  refused?: boolean;
+  retryable?: boolean;
   prNumber: number;
 }
 
-/**
- * Detect an unresolved partial-publish failure on a given PR by locating the failure-report
- * comment (marker) and reading its encoded resolution status. Returns null when there is no
- * report or it is already resolved. The published/total fraction is recovered from the ledger
- * embedded in the report body so the caller doesn't need the original pipeline output.
- */
 export async function detectUnresolvedFailure(forge: Forge, prNumber: number): Promise<UnresolvedFailure | null> {
-  let body: string | undefined;
+  let comment: ForgeComment | null;
   try {
-    body = (await forge.findComment(prNumber, FAILURE_MARKER))?.body;
+    ({ comment } = await findFailureReport(forge, prNumber));
   } catch {
     return null;
   }
 
-  if (!body) return null;
-  if (parseFailureReportStatus(body) !== 'unresolved') return null;
+  if (!comment?.body) {
+    return null;
+  }
+  const body = comment.body;
+  if (parseFailureReportStatus(body) !== 'unresolved') {
+    return null;
+  }
+  // A refused merge put nothing on the base branch, so it isn't an unfinished release.
+  if (parseFailureReportData(body)?.phase === 'pre-merge') {
+    return null;
+  }
 
   return parseReportLedgerSummary(body, prNumber);
 }
 
-/**
- * Recover the headline numbers from a rendered failure report so the supersede warning can be
- * rebuilt without the original pipeline output. Reads the machine-readable data comment the
- * report embeds — never the human-facing copy, which is free to change.
- */
 function parseReportLedgerSummary(body: string, prNumber: number): UnresolvedFailure | null {
   const data = parseFailureReportData(body);
-  if (!data) return null;
+  if (!data) {
+    return null;
+  }
   return {
     previousLabel: data.label,
     published: data.published,
     total: data.total,
+    refused: data.refused,
+    retryable: data.retryable,
     prNumber,
   };
 }

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getPubInfo, isPubspecYaml, updatePubVersion } from '../../../src/pub/pubHandler.js';
+import { getPubInfo, isPubspecYaml, isReleasablePubspec, updatePubVersion } from '../../../src/pub/pubHandler.js';
 import * as jsonOutput from '../../../src/utils/jsonOutput.js';
 import * as logging from '../../../src/utils/logging.js';
 
@@ -56,7 +56,7 @@ describe('Pub Handler', () => {
       const info = getPubInfo(mockPubspecPath);
 
       expect(fs.existsSync).toHaveBeenCalledWith(mockPubspecPath);
-      expect(parsePubspec).toHaveBeenCalledWith(mockPubspecPath);
+      expect(parsePubspec).toHaveBeenCalledWith(mockPubspecPath, undefined);
 
       expect(info).toEqual({
         name: 'test_package',
@@ -102,6 +102,17 @@ describe('Pub Handler', () => {
     });
   });
 
+  describe('isReleasablePubspec', () => {
+    it('should fail on an unparseable pubspec, naming the file', () => {
+      vi.mocked(parsePubspec, { partial: true }).mockImplementation(() => {
+        throw new Error('Nested mappings are not allowed');
+      });
+      expect(() => isReleasablePubspec(mockPubspecPath)).toThrow(
+        `Cannot parse ${mockPubspecPath}: Nested mappings are not allowed`,
+      );
+    });
+  });
+
   describe('updatePubVersion', () => {
     it('should update the version in pubspec.yaml', () => {
       vi.mocked(jsonOutput.addPackageUpdate, { partial: true }).mockImplementation(() => {});
@@ -109,8 +120,12 @@ describe('Pub Handler', () => {
       updatePubVersion(mockPubspecPath, '2.0.0');
 
       expect(fs.readFileSync).toHaveBeenCalledWith(mockPubspecPath, 'utf-8');
-      expect(fs.writeFileSync).toHaveBeenCalledWith(mockPubspecPath, expect.stringContaining('version: 2.0.0'));
-      expect(jsonOutput.addPackageUpdate).toHaveBeenCalledWith('test_package', '2.0.0', mockPubspecPath);
+      expect(jsonOutput.writeVersionFile).toHaveBeenCalledWith(
+        mockPubspecPath,
+        expect.stringContaining('version: 2.0.0'),
+        false,
+      );
+      expect(jsonOutput.addPackageUpdate).toHaveBeenCalledWith('test_package', '2.0.0', mockPubspecPath, undefined);
       expect(logging.log).toHaveBeenCalledWith(expect.stringContaining('Updated pubspec.yaml at'), 'success');
     });
 
@@ -119,7 +134,7 @@ describe('Pub Handler', () => {
 
       updatePubVersion(mockPubspecPath, '2.0.0');
 
-      const [, writtenContent] = vi.mocked(fs.writeFileSync).mock.calls[0] as [string, string];
+      const [, writtenContent] = vi.mocked(jsonOutput.writeVersionFile).mock.calls[0] as [string, string, boolean];
       expect(writtenContent).toContain('name: test_package');
       expect(writtenContent).toContain('version: 2.0.0');
       expect(writtenContent).toContain('sdk: ">=3.0.0 <4.0.0"');
@@ -129,14 +144,19 @@ describe('Pub Handler', () => {
       vi.mocked(jsonOutput.addPackageUpdate, { partial: true }).mockImplementation(() => {});
 
       updatePubVersion(mockPubspecPath, '2.0.0', true);
-
-      expect(fs.writeFileSync).not.toHaveBeenCalled();
-      expect(jsonOutput.recordPendingWrite).toHaveBeenCalledWith(
+      expect(jsonOutput.writeVersionFile).toHaveBeenCalledWith(
         mockPubspecPath,
         expect.stringContaining('version: 2.0.0'),
+        true,
       );
-      expect(jsonOutput.addPackageUpdate).toHaveBeenCalledWith('test_package', '2.0.0', mockPubspecPath);
+      expect(jsonOutput.addPackageUpdate).toHaveBeenCalledWith('test_package', '2.0.0', mockPubspecPath, undefined);
       expect(logging.log).toHaveBeenCalledWith(expect.stringContaining('[DRY RUN] Would update'), 'success');
+    });
+
+    it('should record the update under recordAs and flag it as root', () => {
+      updatePubVersion(mockPubspecPath, '2.0.0', true, { recordAs: '@scope/pkg', isRoot: true });
+
+      expect(jsonOutput.addPackageUpdate).toHaveBeenCalledWith('@scope/pkg', '2.0.0', mockPubspecPath, true);
     });
 
     it('should write to disk when dryRun is false', () => {
@@ -144,8 +164,8 @@ describe('Pub Handler', () => {
 
       updatePubVersion(mockPubspecPath, '2.0.0', false);
 
-      expect(fs.writeFileSync).toHaveBeenCalledWith(mockPubspecPath, expect.any(String));
-      expect(jsonOutput.addPackageUpdate).toHaveBeenCalledWith('test_package', '2.0.0', mockPubspecPath);
+      expect(jsonOutput.writeVersionFile).toHaveBeenCalledWith(mockPubspecPath, expect.any(String), false);
+      expect(jsonOutput.addPackageUpdate).toHaveBeenCalledWith('test_package', '2.0.0', mockPubspecPath, undefined);
     });
 
     it('should throw if package name is missing', () => {
@@ -177,7 +197,7 @@ describe('Pub Handler', () => {
 
       updatePubVersion(mockPubspecPath, '2.0.0');
 
-      const [, writtenContent] = vi.mocked(fs.writeFileSync).mock.calls[0] as [string, string];
+      const [, writtenContent] = vi.mocked(jsonOutput.writeVersionFile).mock.calls[0] as [string, string, boolean];
       expect(writtenContent).toContain('version: 2.0.0');
       expect(writtenContent).not.toContain('1.0.0');
     });
@@ -188,7 +208,7 @@ describe('Pub Handler', () => {
 
       updatePubVersion(mockPubspecPath, '2.0.0');
 
-      const [, writtenContent] = vi.mocked(fs.writeFileSync).mock.calls[0] as [string, string];
+      const [, writtenContent] = vi.mocked(jsonOutput.writeVersionFile).mock.calls[0] as [string, string, boolean];
       expect(writtenContent).toContain('version: 2.0.0 # current');
     });
 
@@ -198,7 +218,7 @@ describe('Pub Handler', () => {
       vi.mocked(jsonOutput.addPackageUpdate, { partial: true }).mockImplementation(() => {});
 
       expect(() => updatePubVersion(mockPubspecPath, '2.0.0')).not.toThrow();
-      expect(jsonOutput.addPackageUpdate).toHaveBeenCalledWith('test_package', '2.0.0', mockPubspecPath);
+      expect(jsonOutput.addPackageUpdate).toHaveBeenCalledWith('test_package', '2.0.0', mockPubspecPath, undefined);
     });
 
     it('should handle errors when updating pubspec.yaml', () => {

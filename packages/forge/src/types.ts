@@ -1,14 +1,3 @@
-/**
- * `Forge` — the remote hosting platform's collaboration API (pull requests, marker comments,
- * labels, commit statuses, releases), behind one vendor-neutral interface.
- *
- * GitHub is the only forge today (`GitHubForge`); a GitLab/Bitbucket adapter would implement the
- * same interface with zero changes to callers. Methods take/return plain data — they never leak
- * Octokit request or response types — so the seam stays swappable and the in-memory fake can stand
- * in for the real platform in tests. `owner`/`repo`/auth are bound when an adapter is constructed,
- * so callers speak only in domain terms (branch, PR number, tag).
- */
-
 export type CommitStatusState = 'error' | 'failure' | 'pending' | 'success';
 export type PullRequestState = 'open' | 'closed';
 export type MergeMethod = 'merge' | 'squash' | 'rebase';
@@ -18,36 +7,35 @@ export interface PullRequestRef {
   url: string;
 }
 
-/** An open standing-release PR, including its current label set. */
 export interface StandingPullRequest extends PullRequestRef {
   labels: string[];
+  /** Identifies the PR to `getAuthoredBody`. */
+  nodeId: string;
 }
 
-/** A PR associated with a commit / closed window; `mergedAt` is null when it was closed unmerged. */
 export interface AssociatedPullRequest {
   number: number;
   mergedAt: string | null;
 }
 
-/** An open PR, enough to decide whether to refresh its preview (skip drafts/the standing PR) and to
- *  scope that preview's analysis (`baseSha`) without an event payload. */
 export interface OpenPullRequest {
   number: number;
   headRef: string;
-  draft: boolean;
-  baseSha: string;
+  baseRef: string;
 }
 
-/** An issue as returned by the issues endpoint (a PR is also an issue). */
 export interface IssueDetails {
   body: string;
   title: string;
   labels: string[];
-  /** True when the issue is really a pull request (the API returns a `pull_request` field). */
+  /** The issues endpoint also returns PRs. */
   isPullRequest: boolean;
+  state: IssueState;
+  author?: CommentAuthor;
+  /** GitHub's author_association: OWNER, MEMBER and COLLABORATOR identify maintainers. */
+  authorAssociation?: string;
 }
 
-/** A reference to an issue after creation/lookup. */
 export interface IssueRef {
   number: number;
   url: string;
@@ -70,37 +58,56 @@ export interface IssueChanges {
 export interface PullRequestDetails {
   body: string;
   labels: string[];
+  headSha?: string;
+  headRef?: string;
+  baseRef?: string;
+  merged?: boolean;
+  /** For a merged PR, the commit the merge put on the base branch. */
+  mergeCommitSha?: string;
+  mergedBy?: { login: string; type?: string };
 }
 
-/** The author of a comment, as reported by the forge. `type` is `'Bot'` for a GitHub App / bot
- *  actor (the tool itself), `'User'` for a human. Used to bind a machine-state marker comment (e.g.
- *  the release manifest) to the bot identity so a human-authored forgery is never trusted. */
 export interface CommentAuthor {
   login?: string;
+  /** `'Bot'` for a GitHub App / bot actor, `'User'` for a human. */
   type?: string;
 }
 
-/** A located issue/PR comment. `user` is the comment's author when the forge reports one; absent on
- *  the in-memory fake / legacy paths that never recorded it. */
 export interface ForgeComment {
   id: number;
+  /** Identifies the comment to `getAuthoredBody`. */
+  nodeId: string;
   body: string;
   user?: CommentAuthor;
 }
 
 /**
- * Whether a marker comment was authored by the bot/app identity (the tool) rather than a human.
- * A machine-state marker (the release manifest, previews, failure reports) is only trustworthy when
- * the bot wrote it; a human-authored comment carrying the same marker is a forgery/pre-seed and must
- * not be adopted or trusted.
- *
- * Fails open on an unknown author (`user` absent) — the real GitHub adapter always reports one, so
- * `undefined` only occurs on the fake/legacy paths, where treating it as ours preserves behavior.
+ * A machine-state marker comment (the release manifest, previews, failure reports) is only trustworthy when a bot
+ * wrote it. An unknown author is untrusted, since GitHub's API can report none.
  */
 export function isBotComment(comment: Pick<ForgeComment, 'user'>): boolean {
   const user = comment.user;
-  if (!user) return true;
-  return user.type === 'Bot' || (user.login !== undefined && user.login.endsWith('[bot]'));
+  return user?.type === 'Bot' || user?.login?.endsWith('[bot]') === true;
+}
+
+/** A PR's, issue's or comment's body with who wrote it and who last edited it, read together. */
+export interface AuthoredBody {
+  body: string;
+  author?: CommentAuthor;
+  /** Unset when the body was never edited. */
+  editor?: CommentAuthor;
+  lastEditedAt?: string;
+  /**
+   * Who made each of the latest 100 revisions, newest first, ending with the original if it's among them. `undefined`
+   * for an account that no longer exists.
+   */
+  editors: Array<CommentAuthor | undefined>;
+}
+
+export interface LabelEvent {
+  action: 'labeled' | 'unlabeled';
+  label: string;
+  actor?: CommentAuthor;
 }
 
 export interface NewPullRequest {
@@ -122,7 +129,6 @@ export interface NewLabel {
   description: string;
 }
 
-/** Whether `createLabel` actually created the label or found it already present (idempotent). */
 export type CreateLabelResult = 'created' | 'exists';
 
 export interface CommitStatus {
@@ -162,67 +168,56 @@ export interface ReleaseChanges {
   prerelease: boolean;
 }
 
-/**
- * A user's permission level on the repository, highest→lowest. Vendor-neutral: GitHub's role names
- * map directly; another forge's roles would map to the nearest rung. `none` covers an outside/unknown
- * actor. Used to authorize who may steer the standing PR (selection, labels, merge).
- */
 export type RepoPermission = 'admin' | 'maintain' | 'write' | 'triage' | 'read' | 'none';
 
+/**
+ * The hosting platform's collaboration API behind one vendor-neutral interface. Methods take/return plain data, never
+ * Octokit types, so the seam stays swappable and the in-memory fake can stand in for the platform. `owner`/`repo`/auth
+ * are bound at construction, so callers speak only in domain terms.
+ */
 export interface Forge {
-  // — Pull requests —
-  /** PRs associated with a commit (used to map merge commits back to their PRs). */
   listPullRequestsForCommit(commitSha: string): Promise<AssociatedPullRequest[]>;
-  /** The open standing-release PR whose head is `branch`, with its labels, or null. */
+  /** The open PR whose head is `branch`. */
   findStandingPR(branch: string): Promise<StandingPullRequest | null>;
-  /** Recently-closed PRs whose head is `branch`, most-recently-updated first. */
+  /** PRs whose head is `branch`, most-recently-updated first. */
   listRecentlyClosedPullRequests(branch: string, limit: number): Promise<AssociatedPullRequest[]>;
-  /** All open PRs (number, head ref, draft flag, base SHA), most-recently-updated first, page-capped. */
-  listOpenPullRequests(): Promise<OpenPullRequest[]>;
-  /** Issue view of a PR (body, title, labels, and whether it is a PR). */
+  /** Up to `limit` open PRs into `base`, most-recently-updated first. */
+  listOpenPullRequests(base: string, limit: number): Promise<OpenPullRequest[]>;
   getIssue(issueNumber: number): Promise<IssueDetails>;
-  /** PR view (body + labels). */
   getPullRequest(prNumber: number): Promise<PullRequestDetails>;
+  /** The body, author and editors of the PR, issue or comment `nodeId` identifies. */
+  getAuthoredBody(nodeId: string): Promise<AuthoredBody>;
   createPullRequest(pr: NewPullRequest): Promise<PullRequestRef>;
   updatePullRequest(prNumber: number, changes: PullRequestChanges): Promise<void>;
-  mergePullRequest(prNumber: number, method: MergeMethod): Promise<void>;
+  /** With `sha`, the merge fails unless the PR's head is still that commit. */
+  mergePullRequest(prNumber: number, method: MergeMethod, sha?: string): Promise<void>;
 
-  // — Issues —
   createIssue(issue: NewIssue): Promise<IssueRef>;
-  /** Update an issue's title/body, or close it (`state: 'closed'`). */
   updateIssue(issueNumber: number, changes: IssueChanges): Promise<void>;
-  /** The most-recent open issue (not a PR) carrying `label`, or null — for idempotent reuse of a
-   *  single standing issue (e.g. the manual-mode release draft) instead of stacking new ones. */
-  findOpenIssueByLabel(label: string): Promise<IssueRef | null>;
+  /** Open issues (not PRs) carrying `label`, most-recent first. */
+  listOpenIssuesByLabel(label: string): Promise<IssueRef[]>;
 
-  // — Marker comments —
-  /** The first comment whose body starts with `marker` (id + body), or null. */
+  /** The first bot comment whose body starts with `marker`, else the first such comment by anyone. */
   findComment(prNumber: number, marker: string): Promise<ForgeComment | null>;
-  createComment(prNumber: number, body: string): Promise<void>;
-  updateComment(commentId: number, body: string): Promise<void>;
-  /** Create the marker comment, or update the existing one — never stack a second. */
-  upsertMarkerComment(prNumber: number, marker: string, body: string): Promise<void>;
+  createComment(prNumber: number, body: string): Promise<ForgeComment>;
+  updateComment(commentId: number, body: string): Promise<ForgeComment>;
+  upsertMarkerComment(prNumber: number, marker: string, body: string): Promise<ForgeComment>;
 
-  // — Labels —
-  /** Every label name defined on the repository. */
   listLabelNames(): Promise<string[]>;
-  /** Create a label; resolves to 'exists' (not an error) when it is already present. */
+  /** Resolves to 'exists' rather than throwing when the label is already present. */
   createLabel(label: NewLabel): Promise<CreateLabelResult>;
-  /** Replace the full label set on an issue/PR. */
   setLabels(issueNumber: number, labels: string[]): Promise<void>;
+  /** Every label added to or removed from an issue or PR, oldest first. */
+  listLabelEvents(issueNumber: number): Promise<LabelEvent[]>;
 
-  // — Authorization —
-  /** The actor's permission level on the repo (for gating who may steer the standing PR). Returns
-   *  'none' for an unknown/outside actor rather than throwing. */
+  /** Returns 'none' for an unknown/outside actor rather than throwing. */
   getActorPermission(username: string): Promise<RepoPermission>;
-  /** Whether `username` is an active member of `org`/`teamSlug`. Returns false when not a member;
-   *  throws on an access error (e.g. a token without org-read scope) so the caller can surface it. */
+  /** Returns false only for a non-member; throws on an access error (e.g. a token without org-read scope) so the
+   *  caller can surface it. */
   isTeamMember(org: string, teamSlug: string, username: string): Promise<boolean>;
 
-  // — Commit status —
   setCommitStatus(status: CommitStatus): Promise<void>;
 
-  // — Releases —
   listReleases(): Promise<ReleaseSummary[]>;
   createRelease(release: NewRelease): Promise<ReleaseRef>;
   updateRelease(releaseId: number, release: ReleaseChanges): Promise<ReleaseRef>;

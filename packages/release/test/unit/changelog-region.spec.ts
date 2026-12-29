@@ -21,8 +21,6 @@ describe('changelog-region', () => {
         cl('@scope/lib', [{ type: 'fix', description: 'Lib fix' }]),
       ]);
       const block = render(['@scope/app', '@scope/lib'], false, '  ');
-      // One <details> covering both packages, grouped by Keep-a-Changelog type. The disclosure tags stay
-      // un-quoted (raw HTML); only the inner content is blockquoted (`> `), indented to nest under its row.
       expect(block).toContain('  <details><summary>Changelog (2 entries)</summary>');
       expect(block).toContain('  > #### Added');
       expect(block).toContain('  > - App feature');
@@ -78,11 +76,84 @@ describe('changelog-region', () => {
     }
 
     it('should de-duplicate a change shared by two packages into one attributed line', () => {
-      const shared = { type: 'fix', description: 'Patch serializer' };
+      const shared = { id: 'aaaaaaaaaaaa', type: 'fix', description: 'Patch serializer' };
       const footer = renderCombinedFooter(output({ changelogs: [cl('@scope/a', [shared]), cl('@scope/b', [shared])] }));
       expect(footer.split('Patch serializer').length - 1).toBe(1);
       expect(footer).toContain('Show all changes (1 change, de-duplicated)');
       expect(footer).toContain('_(a, b)_');
+    });
+
+    it('should list each change without an id, even when two match', () => {
+      const change = { type: 'fix', description: 'Patch serializer' };
+      const footer = renderCombinedFooter(output({ changelogs: [cl('@scope/a', [change]), cl('@scope/b', [change])] }));
+      expect(footer).toContain('- Patch serializer _(a)_');
+      expect(footer).toContain('- Patch serializer _(b)_');
+    });
+
+    it('should list matching changes from different commits separately and one commit once', () => {
+      const change = { type: 'fix', description: 'Patch serializer' };
+      const footer = renderCombinedFooter(
+        output({
+          changelogs: [
+            cl('@scope/a', [{ ...change, id: 'aaaaaaaaaaaa' }]),
+            cl('@scope/b', [
+              { ...change, id: 'aaaaaaaaaaaa' },
+              { ...change, id: 'bbbbbbbbbbbb' },
+            ]),
+          ],
+        }),
+      );
+      expect(footer).toContain('- Patch serializer _(a, b)_');
+      expect(footer).toContain('- Patch serializer _(b)_');
+      expect(footer).toContain('Show all changes (2 changes, de-duplicated)');
+    });
+
+    it('should list a breaking change under a leading Breaking heading, not its commit type', () => {
+      const footer = renderCombinedFooter(
+        output({
+          changelogs: [
+            cl('@scope/a', [
+              { type: 'fix', description: 'Patch serializer' },
+              { type: 'fix', description: 'Reject the old preset', breaking: true },
+            ]),
+          ],
+        }),
+      );
+      expect(footer).toContain(
+        '> #### Breaking\n>\n> - Reject the old preset\n>\n> #### Fixed\n>\n> - Patch serializer',
+      );
+    });
+
+    it('should order sections as the published changelog does', () => {
+      const footer = renderCombinedFooter(
+        output({
+          changelogs: [
+            cl('@scope/a', [
+              { type: 'fix', description: 'A fix' },
+              { type: 'deprecated', description: 'A deprecation' },
+              { type: 'changed', description: 'A change' },
+              { type: 'feat', description: 'A feature' },
+            ]),
+          ],
+        }),
+      );
+      const headings = footer.split('\n').filter((l) => l.startsWith('> #### '));
+      expect(headings).toEqual(['> #### Added', '> #### Changed', '> #### Deprecated', '> #### Fixed']);
+    });
+
+    it('should keep a breaking change apart from a non-breaking one with the same subject', () => {
+      const footer = renderCombinedFooter(
+        output({
+          changelogs: [
+            cl('@scope/a', [{ type: 'fix', description: 'Reject the old preset' }]),
+            cl('@scope/b', [{ type: 'fix', description: 'Reject the old preset', breaking: true }]),
+          ],
+        }),
+      );
+      expect(footer).toContain(
+        '> #### Breaking\n>\n> - Reject the old preset _(b)_\n>\n> #### Fixed\n>\n> - Reject the old preset _(a)_',
+      );
+      expect(footer).toContain('Show all changes (2 changes, de-duplicated)');
     });
 
     it('should keep same-description changes with different scopes as distinct lines', () => {
@@ -94,8 +165,8 @@ describe('changelog-region', () => {
           ],
         }),
       );
-      expect(footer).toContain('(`cli`)');
-      expect(footer).toContain('(`router`)');
+      expect(footer).toContain('- **cli**: Fix edge case');
+      expect(footer).toContain('- **router**: Fix edge case');
       expect(footer).toContain('Show all changes (2 changes, de-duplicated)');
     });
 
@@ -118,7 +189,7 @@ describe('changelog-region', () => {
           ],
         }),
       );
-      // The `(#467)` carried into the description is removed — it shows once, in the appended label.
+      // The `(#467)` carried into the description is removed - it shows once, in the appended label.
       expect(footer).toContain('failed queued batch (PR [#475](https://github.com/octocat/hello/pull/475)');
       expect(footer).toContain('closes [#467](https://github.com/octocat/hello/issues/467)');
       expect(footer).not.toContain('batch (#467)');
@@ -213,7 +284,7 @@ describe('changelog-region', () => {
         cl('@scope/app', [{ type: 'feat', description: 'Bump @wdio/native-cdp-bridge' }], repo),
       ]);
       const block = render(['@scope/app'], false, '');
-      expect(block).toContain('- Bump \\@wdio/native-cdp-bridge');
+      expect(block).toContain('- Bump `@wdio/native-cdp-bridge`');
     });
 
     it('should render refs and escape mentions in the combined footer', () => {
@@ -222,7 +293,7 @@ describe('changelog-region', () => {
           changelogs: [cl('@scope/a', [{ type: 'fix', description: 'Fix @octocat case', issueIds: ['#7'] }], repo)],
         }),
       );
-      expect(footer).toContain('- Fix \\@octocat case ([#7](https://github.com/octocat/hello/issues/7))');
+      expect(footer).toContain('- Fix `@octocat` case ([#7](https://github.com/octocat/hello/issues/7))');
     });
 
     it('should honour escape mode in the combined footer', () => {
@@ -278,8 +349,7 @@ describe('changelog-region', () => {
       const footer = renderCombinedFooter(
         output({ changelogs: [cl('@scope/a', [{ type: 'feat', description: 'A feature' }], repo)] }),
       );
-      // The <details>/<summary>/</details> raw-HTML tags render un-quoted; only the inner content
-      // carries the `> ` bar (blank lines keep a bare `>`), with a plain blank line separating them.
+      // A plain blank line separates the raw-HTML tags from the quoted content.
       expect(footer).toContain('<details><summary>Show all changes (1 change, de-duplicated)</summary>');
       expect(footer).not.toContain('> <details>');
       expect(footer).not.toContain('> </details>');
@@ -298,7 +368,6 @@ describe('changelog-region', () => {
       ]);
       const block = render(['@scope/app'], false, '  ');
       const bl = block.split('\n');
-      // Disclosure tags carry only the indent; the inner content is `  > `-prefixed.
       expect(bl[0]).toBe('  <details><summary>Changelog (1 entry)</summary>');
       expect(bl[bl.length - 1]).toBe('  </details>');
       expect(block).toContain('  > #### Added');
@@ -327,9 +396,8 @@ describe('changelog-region', () => {
         cl('@scope/shared', [{ type: 'fix', description: 'Shared fix' }]),
       ]);
       const region = renderSelectionRegion(updates, new Set(), cfg(), render);
-      // The shared change is intentionally duplicated — each unit's pane is self-contained.
+      // The shared change is intentionally duplicated - each unit's pane is self-contained.
       expect(region.split('Shared fix').length - 1).toBe(2);
-      // Each unit aggregates its primary plus the shared child.
       expect(region).toContain('A feature');
       expect(region).toContain('B feature');
     });
@@ -340,8 +408,8 @@ describe('changelog-region', () => {
       return { dryRun: false, updates: [], changelogs: [], tags: [], ...over };
     }
 
-    // Deps bumps reach this surface as `type: 'changed'` (commitParser maps `chore(deps)` → changed),
-    // so the bucket assertions here mirror the real pipeline: not demoted, they'd land under Changed.
+    // Deps bumps reach this surface as `type: 'changed'` (commitParser maps `chore(deps)` → changed), so undemoted
+    // they'd land under Changed.
     it('should demote deps-scoped entries into a trailing subsection while user-facing types stay', () => {
       const render = makeRowChangelogRenderer([
         cl('@scope/app', [
@@ -351,19 +419,28 @@ describe('changelog-region', () => {
         ]),
       ]);
       const block = render(['@scope/app'], false, '');
-      // User-facing buckets keep their entries…
       expect(block).toContain('#### Added');
       expect(block).toContain('- App feature');
       expect(block).toContain('#### Fixed');
       expect(block).toContain('- App fix');
-      // …and the deps entry is pulled out of Changed into its own subsection.
       expect(block).not.toContain('#### Changed');
       expect(block).toContain('#### Dependencies & version bumps');
-      expect(block).toContain('- bump the npm-dependencies group');
-      // The subsection trails every user-facing bucket.
+      expect(block).toContain('- **deps**: bump the npm-dependencies group');
       const demoted = block.indexOf('#### Dependencies & version bumps');
       expect(demoted).toBeGreaterThan(block.indexOf('#### Added'));
       expect(demoted).toBeGreaterThan(block.indexOf('#### Fixed'));
+    });
+
+    it('should lead with a breaking change from a demoted scope instead of demoting it', () => {
+      const render = makeRowChangelogRenderer([
+        cl('@scope/app', [
+          { type: 'changed', description: 'bump lodash', scope: 'deps' },
+          { type: 'changed', description: 'require node 22', scope: 'deps', breaking: true },
+        ]),
+      ]);
+      expect(render(['@scope/app'], false, '')).toContain(
+        '> #### Breaking\n>\n> - **deps**: require node 22\n>\n> #### Dependencies & version bumps\n>\n> - **deps**: bump lodash',
+      );
     });
 
     it('should give the demoted subsection a bare heading — no count, no descriptor', () => {
@@ -397,60 +474,44 @@ describe('changelog-region', () => {
           ],
         }),
       );
-      // Nothing removed — the demoted entry is still one of the de-duplicated changes.
       expect(footer).toContain('Show all changes (2 changes, de-duplicated)');
       expect(footer).toContain('#### Added');
       expect(footer).not.toContain('#### Changed');
       expect(footer).toContain('#### Dependencies & version bumps');
-      expect(footer).toContain('- bump deps');
+      expect(footer).toContain('- **deps**: bump deps');
       expect(footer.indexOf('#### Dependencies & version bumps')).toBeGreaterThan(footer.indexOf('#### Added'));
     });
 
     it('should keep per-entry attribution on a demoted change shared across packages', () => {
-      const shared = { type: 'changed', description: 'bump shared dep', scope: 'deps' } as const;
+      const shared = { id: 'aaaaaaaaaaaa', type: 'changed', description: 'bump shared dep', scope: 'deps' } as const;
       const footer = renderCombinedFooter(output({ changelogs: [cl('@scope/a', [shared]), cl('@scope/b', [shared])] }));
       expect(footer).toContain('#### Dependencies & version bumps');
-      // De-duplicated to one demoted line, attributed to both packages.
       expect(footer.split('bump shared dep').length - 1).toBe(1);
       expect(footer).toContain('_(a, b)_');
     });
 
-    it('should render every scope inline when demoteScopes is empty', () => {
-      const render = makeRowChangelogRenderer(
-        [cl('@scope/app', [{ type: 'changed', description: 'bump deps', scope: 'deps' }])],
-        'link',
-        [],
-      );
-      const block = render(['@scope/app'], false, '');
-      expect(block).not.toContain('Dependencies & version bumps');
-      // Rendered inline in its normal type bucket, with its scope label.
-      expect(block).toContain('#### Changed');
-      expect(block).toContain('- bump deps (`deps`)');
-    });
-
-    it('should demote whichever scopes are configured', () => {
-      const render = makeRowChangelogRenderer(
-        [
-          cl('@scope/app', [
-            { type: 'feat', description: 'App feature' },
-            { type: 'changed', description: 'retune workflow', scope: 'ci' },
-          ]),
-        ],
-        'link',
-        ['ci'],
-      );
-      const block = render(['@scope/app'], false, '');
-      expect(block).toContain('#### Added');
-      expect(block).toContain('#### Dependencies & version bumps');
-      expect(block).toContain('- retune workflow');
-      // The ci-scoped entry is demoted, so no Changed bucket remains.
+    it('should demote Dependabot deps-dev entries in rows and the combined footer', () => {
+      const changelogs = [
+        cl('@scope/app', [
+          { type: 'feat', description: 'App feature' },
+          { type: 'changed', description: 'bump the development-dependencies group', scope: 'deps-dev' },
+        ]),
+      ];
+      const block = makeRowChangelogRenderer(changelogs)(['@scope/app'], false, '');
       expect(block).not.toContain('#### Changed');
+      expect(block).toContain('#### Dependencies & version bumps');
+      expect(block).toContain('- **deps-dev**: bump the development-dependencies group');
+
+      const footer = renderCombinedFooter(output({ changelogs }));
+      expect(footer).not.toContain('#### Changed');
+      expect(footer).toContain('#### Dependencies & version bumps');
+      expect(footer).toContain('- **deps-dev**: bump the development-dependencies group');
     });
   });
 
   describe('countCombinedChanges', () => {
     it('should total the footer count — every distinct change once across packages and shared entries', () => {
-      const shared = { type: 'fix', description: 'Shared serializer fix' };
+      const shared = { id: 'aaaaaaaaaaaa', type: 'fix', description: 'Shared serializer fix' };
       const versionOutput: VersionOutput = {
         dryRun: false,
         updates: [],

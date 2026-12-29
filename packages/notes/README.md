@@ -9,15 +9,16 @@
 
 **Changelog and release notes generation from conventional commits**
 
-Generates CHANGELOG.md and release notes from `@releasekit/version` output, with optional LLM-powered enhancement and flexible templating.
+Generates CHANGELOG.md and release notes from `@releasekit/version` output, with flexible templating and optional LLM-enhanced release notes.
 
 ## Features
 
-- 📝 **Conventional changelog** — Keep a Changelog, Angular, or custom format
-- 🤖 **LLM enhancement** (optional) — enhance descriptions, summarize, categorize, or generate prose release notes
+- 📝 **Conventional changelog** — Keep a Changelog, or your own template
+- 🤖 **LLM-enhanced release notes** — enhance descriptions, summarize, categorize, or generate prose; `CHANGELOG.md` stays commit-derived
 - 🎨 **Flexible templating** — Liquid, Handlebars, or EJS; single-file or composable layout
 - 📦 **Monorepo support** — root aggregation, per-package changelogs, or both
 - 🔀 **Changelog + release notes** — a cumulative `CHANGELOG.md` and per-release notes (GitHub release body, or opt-in per-version files), configured independently
+- 🙌 **Contributor credits** — thank PR authors on their entries and list a release's contributors
 - 🔍 **Dry-run mode** — preview without writing files
 
 ## Installation
@@ -34,7 +35,7 @@ npm install -g @releasekit/notes
 pnpm add -g @releasekit/notes
 ```
 
-> **Note:** ESM only. Requires Node.js 20+.
+> **Note:** ESM only. Requires Node.js 22.12+.
 
 ## Quick Start
 
@@ -46,56 +47,19 @@ releasekit-version --json | releasekit-notes
 releasekit-notes --input version-data.json
 
 # Preview without writing
-releasekit-notes --dry-run
+releasekit-notes --input version-data.json --dry-run
 
-# With LLM enhancement
+# With LLM-enhanced release notes
 releasekit-notes --input version-data.json \
+  --release-notes-dir release-notes \
   --llm-provider openai \
-  --llm-model gpt-4o-mini \
+  --llm-model <your-model> \
   --llm-tasks enhance,summarize
 ```
 
 ## CLI Reference
 
-### `releasekit-notes generate` (default)
-
-| Flag | Description | Default |
-|------|-------------|---------|
-| `-i, --input <file>` | Input file path | stdin |
-| `--changelog-mode <mode>` | Changelog location: `root`, `packages`, `both` | `root` |
-| `--changelog-file <name>` | Changelog file name override | `CHANGELOG.md` |
-| `--no-changelog` | Disable changelog generation | — |
-| `--release-notes-dir <dir>` | Write per-version release-notes files to this directory | — |
-| `--no-release-notes` | Disable release notes generation | — |
-| `-t, --template <path>` | Template file or directory | built-in |
-| `-e, --engine <engine>` | Template engine: `handlebars`, `liquid`, `ejs` | `liquid` |
-| `--monorepo <mode>` | Monorepo mode: `root`, `packages`, `both` | — |
-| `--llm-provider <name>` | LLM provider | — |
-| `--llm-model <model>` | LLM model | — |
-| `--llm-base-url <url>` | Base URL for openai-compatible providers | — |
-| `--llm-tasks <tasks>` | Comma-separated tasks: `enhance`, `summarize`, `categorize`, `release-notes` | — |
-| `--no-llm` | Disable LLM processing | — |
-| `--target <package>` | Filter to a specific package name | — |
-| `--config <path>` | Config file path | `releasekit.config.json` |
-| `--regenerate` | Regenerate entire file instead of prepending | `false` |
-| `--dry-run` | Preview without writing | `false` |
-| `-v, --verbose` | Verbose logging (repeat for more: `-vv`) | — |
-| `-q, --quiet` | Suppress non-error output | — |
-
-### `releasekit-notes auth <provider>`
-
-Store an API key for an LLM provider.
-
-```bash
-releasekit-notes auth openai
-releasekit-notes auth anthropic --key sk-ant-...
-```
-
-Keys are saved to `~/.config/releasekit/auth.json`.
-
-### `releasekit-notes providers`
-
-List available LLM providers.
+The commands are in the [CLI reference](../../docs/cli.md#releasekit-notes): [`generate`](../../docs/cli.md#releasekit-notes-generate) (the default), [`auth`](../../docs/cli.md#releasekit-notes-auth-provider) and [`providers`](../../docs/cli.md#releasekit-notes-providers).
 
 ## Configuration
 
@@ -116,19 +80,42 @@ All options live under the `notes` key in `releasekit.config.json`:
     "releaseNotes": {
       "llm": {
         "provider": "openai",
-        "model": "gpt-4o-mini",
+        "model": "<your-model>",
         "tasks": {
           "enhance": true,
           "summarize": true
         }
       }
-    },
-    "updateStrategy": "prepend"
+    }
   }
 }
 ```
 
 `changelog` and `releaseNotes` are configured independently. Set either to `false` to disable it entirely.
+
+## Contributor credits
+
+Set `notes.releaseNotes.contributors` to credit the authors of the PRs that changes shipped through. `{}` enables both per-entry thanks and a contributors list:
+
+```json
+{
+  "notes": {
+    "releaseNotes": {
+      "contributors": {
+        "thanks": { "text": ", thank you ${author}" },
+        "list": { "title": "Contributors" },
+        "exclude": ["some-login", "external-bot-*"]
+      }
+    }
+  }
+}
+```
+
+The default thanks text is `, thank you ${author}` and the default list title is `Contributors`; the example shows both explicitly. Set `thanks: false` or `list: false` to disable only that output. `${author}` expands to the PR author's `@username`.
+
+Credits apply to GitHub release bodies and release-notes files. Thanks go after an entry's description and before its refs, and skip maintainers whose GitHub `author_association` is `OWNER`, `MEMBER`, or `COLLABORATOR`. The list comes after the release entries and before its links section, includes maintainers, and deduplicates authors in order of first appearance. LLM-generated release prose gets only the list appended, with no inline thanks, including in the project-wide and bundled sections beside it. Bots, excluded usernames or globs, and entries without a PR are not credited. In a standing PR or release draft body the notes show the author's `\@username`, so writing the body pings nobody; the published release shows the same text.
+
+Lookup needs `GITHUB_TOKEN` or `GH_TOKEN`; without either, ReleaseKit warns and renders no credits. It works without an LLM and shares each PR lookup with `llm.context.pullRequests` when both are enabled. Custom release-notes templates receive each credited entry's `author` and the version's `contributors` array; see the [templates guide](./docs/templates.md).
 
 ## LLM Providers
 
@@ -138,29 +125,21 @@ LLM configuration lives under `notes.releaseNotes.llm`:
 |----------|-----|------|
 | OpenAI | `openai` | `OPENAI_API_KEY` or `releasekit-notes auth openai` |
 | Anthropic | `anthropic` | `ANTHROPIC_API_KEY` or `releasekit-notes auth anthropic` |
-| Ollama | `ollama` | None (local) |
-| OpenAI-compatible | `openai-compatible` | Varies — set `baseURL` and `apiKey` |
+| Ollama | `ollama` | None locally; `OLLAMA_API_KEY` for Ollama Cloud |
+| OpenAI-compatible | `openai-compatible` | `OPENAI_API_KEY`, `releasekit-notes auth openai-compatible` or `apiKey` |
 
 ### LLM Tasks
 
 | Task | What it does |
 |------|-------------|
-| `enhance` | Rewrites each changelog entry description to be clearer |
-| `summarize` | Generates a one-paragraph summary of the release |
-| `categorize` | Groups entries into semantic categories (default set: Breaking, New, Changed, Fixed, Developer) |
+| `enhance` | Rewrites each entry description in the release notes to be clearer |
+| `summarize` | Generates a 2–3 sentence summary, printed above the entries |
+| `categorize` | Groups entries into semantic categories (default set: New, Changed, Fixed, Developer); breaking entries lead under Breaking |
 | `releaseNotes` | Generates full prose release notes (use as GitHub release body) |
 
 ## Templates
 
-### Built-in Templates
-
-| Name | Engine | Description |
-|------|--------|-------------|
-| `keep-a-changelog` | Liquid | [Keep a Changelog](https://keepachangelog.com) format (default) |
-| `angular` | Handlebars | Angular-style changelog |
-| `github-release` | EJS | GitHub release notes format |
-
-### Custom Templates
+Without a template, the built-in renderer writes [Keep a Changelog](https://keepachangelog.com) sections.
 
 ```bash
 # Single file
@@ -242,7 +221,7 @@ const result = await runPipeline(input, config, false);
 ## Documentation
 
 **Getting Started**
-- [Configuration reference](./docs/configuration.md) — all `notes.*` options
+- [Configuration reference](../../docs/configuration.md#notes) — all `notes.*` options
 - [LLM providers](./docs/llm-providers.md) — provider setup, auth, tasks, prompt customisation
 
 **Guides**

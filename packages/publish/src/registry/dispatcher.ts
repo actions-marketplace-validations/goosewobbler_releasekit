@@ -5,15 +5,8 @@ import { getExecErrorOutput } from '../utils/exec.js';
 import { classifyPublishError, withPublishRetry } from '../utils/publish-retry.js';
 import type { Registry, RegistryTarget } from './types.js';
 
-/** Bounded auto-retry for transient registry blips: initial attempt + 2 retries. */
-const PUBLISH_RETRY = { maxAttempts: 3, initialDelay: 1000 } as const;
+const PUBLISH_RETRY = { maxAttempts: 3, initialDelay: 1000, rateLimitDelay: 60_000 } as const;
 
-/**
- * Drive one registry through the shared publish lifecycle. Every registry-specific decision lives
- * behind the `Registry` interface; this function owns what they all share — the per-target result,
- * the already-published idempotency handling, bounded retry for transient blips, the fail-fast
- * throw on a real failure, and accumulation into `ctx.output`.
- */
 export async function runPublishStage<T extends RegistryTarget, S>(
   registry: Registry<T, S>,
   ctx: PipelineContext,
@@ -27,25 +20,28 @@ export async function runPublishStage<T extends RegistryTarget, S>(
   const dryRun = ctx.cliOptions.dryRun;
   const results = ctx.output[registry.id];
 
-  // Discover before authenticating: an enabled registry with nothing to publish must no-op, not
-  // demand credentials it will never use. `enabled` means "publish the detected packages of this
-  // kind", so a repo with none (e.g. no crates) must not fail on a missing registry token.
+  // Discover before authenticating so an enabled registry with nothing to publish (e.g. no crates) no-ops
+  // rather than failing on a missing registry token.
   const targets = await registry.discover(ctx);
   if (targets.length === 0) {
-    // Restores the per-registry "nothing to do" breadcrumb the old per-target stages logged, so
-    // verbose output still confirms the stage ran and found no targets (vs. not running at all).
     debug(`[${registry.id}] No targets found, nothing to publish`);
     return;
   }
 
   const session = await registry.authCheck(ctx);
+  const rateLimitBudget = ctx.rateLimitBudget ?? { remaining: ctx.config.maxRateLimitWait };
 
   try {
     await registry.prepare?.(ctx, session);
 
     for (const target of targets) {
+      if (registry.handles?.(target) === false) {
+        continue;
+      }
+
       const result: PublishResult = {
         packageName: target.packageName,
+        updatePackageName: target.updatePackageName,
         version: target.version,
         registry: registry.id,
         success: false,
@@ -57,7 +53,9 @@ export async function runPublishStage<T extends RegistryTarget, S>(
         result.skipped = true;
         result.success = true;
         result.reason = skip.reason;
-        if (skip.alreadyPublished) result.alreadyPublished = true;
+        if (skip.alreadyPublished) {
+          result.alreadyPublished = true;
+        }
         results.push(result);
         continue;
       }
@@ -74,20 +72,24 @@ export async function runPublishStage<T extends RegistryTarget, S>(
       try {
         await withPublishRetry(() => registry.publish(target, ctx, session), {
           ...PUBLISH_RETRY,
+          rateLimitBudget,
+          registryName: registry.displayName,
           label: `${target.packageName}@${target.version}`,
-          // Never retry an already-published conflict — it resolves as a skip below.
-          shouldRetry: (error) =>
-            !registry.alreadyPublishedPattern.test(getExecErrorOutput(error)) &&
-            classifyPublishError(error) === 'transient',
-          // Recorded via callback (not the return value) so the failure paths below — including
-          // exhaustion — still carry the attempt count.
+          // Never retry an already-published conflict - it resolves as a skip below.
+          classify: (error) =>
+            registry.alreadyPublishedPattern.test(getExecErrorOutput(error))
+              ? 'permanent'
+              : classifyPublishError(error),
+          // Via callback, not the return value, so the failure paths below still carry the attempt count.
           onAttempt: (attempt) => {
             result.attempts = attempt;
           },
         });
 
         result.success = true;
-        if (!dryRun) success(`Published ${target.packageName}@${target.version} to ${registry.displayName}`);
+        if (!dryRun) {
+          success(`Published ${target.packageName}@${target.version} to ${registry.displayName}`);
+        }
         results.push(result);
       } catch (error) {
         // A surfaced already-published conflict (a publish that landed but whose response was lost,

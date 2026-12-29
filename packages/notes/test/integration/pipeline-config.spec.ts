@@ -48,9 +48,9 @@ describe('Pipeline: config.llm.options passthrough', () => {
         capturedOpts = opts;
         const content = JSON.stringify({
           entries: [
-            { category: 'New Features', scope: null },
-            { category: 'Bug Fixes', scope: null },
-            { category: 'Bug Fixes', scope: null },
+            { index: 0, category: 'New Features', scope: null },
+            { index: 1, category: 'Bug Fixes', scope: null },
+            { index: 2, category: 'Bug Fixes', scope: null },
           ],
         });
         return { content, structured: JSON.parse(content) };
@@ -118,35 +118,13 @@ describe('Pipeline: config.llm.options passthrough', () => {
   });
 });
 
-describe('Pipeline: mode both does not double-write root', () => {
+describe('Pipeline: per-package changelogs', () => {
   beforeEach(async () => {
     vi.mocked(fs.existsSync).mockReturnValue(false);
     vi.mocked(fs.mkdirSync).mockReturnValue(undefined as never);
     vi.mocked(fs.writeFileSync).mockReturnValue(undefined);
     const { writeMonorepoChangelogs } = await import('../../src/monorepo/aggregator.js');
     vi.mocked(writeMonorepoChangelogs).mockClear();
-  });
-
-  it('should pass mode: packages to writeMonorepoChangelogs when changelog mode is both', async () => {
-    const { writeMonorepoChangelogs } = await import('../../src/monorepo/aggregator.js');
-    const { runPipeline } = await import('../../src/core/pipeline.js');
-
-    const config: Config = { changelog: { mode: 'both' } };
-    await runPipeline(sampleInput, config, false);
-
-    expect(writeMonorepoChangelogs).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ mode: 'packages' }),
-      expect.anything(),
-      false,
-      expect.anything(),
-    );
-    expect(writeMonorepoChangelogs).not.toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ mode: 'both' }),
-      expect.anything(),
-      expect.anything(),
-    );
   });
 
   it('should pass the changelog fileName to writeMonorepoChangelogs', async () => {
@@ -159,9 +137,8 @@ describe('Pipeline: mode both does not double-write root', () => {
     expect(writeMonorepoChangelogs).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({ fileName: 'CHANGES.md' }),
-      expect.anything(),
+      expect.any(Function),
       false,
-      expect.anything(),
     );
   });
 
@@ -179,26 +156,29 @@ describe('Pipeline: mode both does not double-write root', () => {
     expect(writeMonorepoChangelogs).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({ fileName: 'CHANGELOG.md' }),
-      expect.anything(),
+      expect.any(Function),
       false,
-      expect.anything(),
     );
   });
 
-  it('should forward the configured refs mode to per-package monorepo changelogs', async () => {
+  it('should render per-package changelogs with the configured refs mode', async () => {
     const { writeMonorepoChangelogs } = await import('../../src/monorepo/aggregator.js');
-    const { runPipeline } = await import('../../src/core/pipeline.js');
+    const { runPipeline, createTemplateContext } = await import('../../src/core/pipeline.js');
 
     const config: Config = { changelog: { mode: 'packages', refs: 'strip' } };
     await runPipeline(sampleInput, config, false);
 
-    expect(writeMonorepoChangelogs).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.anything(),
-      expect.anything(),
-      false,
-      'strip',
-    );
+    const render = vi.mocked(writeMonorepoChangelogs).mock.calls[0]?.[2];
+    const pkg = sampleInput.packages[0];
+    if (!render || !pkg) {
+      throw new Error('expected a per-package render');
+    }
+    const withRef = createTemplateContext({
+      ...pkg,
+      repoUrl: 'https://github.com/acme/repo',
+      entries: [{ type: 'fixed', description: 'Fix bug', issueIds: ['#12'] }],
+    });
+    expect(render([withRef])).not.toContain('#12');
   });
 });
 
@@ -302,6 +282,26 @@ describe('Pipeline: skipReleaseNotes / skipChangelogs flags', () => {
     expect(result.files).toContain('release-notes/test-pkg/1.0.0.md');
   });
 
+  it('should write release notes only for releaseNotesFor, laid out for the whole release', async () => {
+    const { detectMonorepo } = await import('../../src/monorepo/aggregator.js');
+    vi.mocked(detectMonorepo).mockReturnValueOnce({ isMonorepo: false, packagesPath: 'packages' });
+
+    const { runPipeline } = await import('../../src/core/pipeline.js');
+    const config: Config = {
+      changelog: { mode: 'root', file: 'CHANGELOG.md' },
+      releaseNotes: { file: { dir: 'release-notes' } },
+    };
+    const packages = sampleInput.packages;
+    const input: ChangelogInput = {
+      ...sampleInput,
+      packages: [...packages, ...packages.map((pkg) => ({ ...pkg, packageName: 'other-pkg' }))],
+    };
+    const result = await runPipeline(input, config, false, { releaseNotesFor: ['other-pkg'] });
+
+    expect(result.files).toEqual(['release-notes/other-pkg/1.0.0.md']);
+    expect(Object.keys(result.releaseNotes ?? {})).toEqual(['other-pkg']);
+  });
+
   it('should preserve existing behaviour with both flags omitted (changelog + release notes both written)', async () => {
     const { runPipeline } = await import('../../src/core/pipeline.js');
     const config: Config = {
@@ -326,7 +326,7 @@ describe('Pipeline: versioned release notes file output', () => {
     const { runPipeline } = await import('../../src/core/pipeline.js');
 
     // detectMonorepo is mocked to isMonorepo: true at the top of this file, so even this
-    // single-package run nests by package — independent releases can't collide on <version>.md.
+    // single-package run nests by package.
     const config: Config = { changelog: false, releaseNotes: { file: { dir: 'release-notes' } } };
     const result = await runPipeline(sampleInput, config, false);
 
@@ -334,7 +334,6 @@ describe('Pipeline: versioned release notes file output', () => {
     const call = vi.mocked(fs.writeFileSync).mock.calls.find(([p]) => p === 'release-notes/test-pkg/1.0.0.md') as
       | [string, string]
       | undefined;
-    // Release notes are not a changelog — no Keep-a-Changelog document header.
     expect(call?.[1]).not.toContain('# Changelog');
   });
 

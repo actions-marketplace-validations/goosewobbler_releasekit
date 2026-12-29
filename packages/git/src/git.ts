@@ -5,53 +5,61 @@ import type {
   Git,
   GitCheckoutOptions,
   GitCommitOptions,
-  GitCountCommitsOptions,
   GitFetchOptions,
   GitForEachRefOptions,
   GitListTagsOptions,
   GitLogOptions,
+  GitLsFilesOptions,
   GitPushOptions,
   GitStatusOptions,
   GitTagOptions,
 } from './types.js';
 
-/** Default ceiling for a push, mirroring the safety the publish package's exec wrapper provided. */
 const DEFAULT_PUSH_TIMEOUT_MS = 120_000;
 
-/** Git can emit a lot on a big `log`; match the publish exec wrapper's generous buffer. */
-const MAX_BUFFER = 1024 * 1024 * 10;
+/** A package's range can be the whole history of a large repo, read with each commit's message. */
+const MAX_BUFFER = 1024 * 1024 * 256;
 
-/** Result of a single git invocation. */
 interface RunResult {
   stdout: string;
   stderr: string;
 }
 
-/** Per-invocation options threaded to the underlying runner. */
 interface RunOptions {
   cwd: string;
-  /** Discard stdio when the output is irrelevant (the "soft" exit-code lookups). */
   ignoreOutput?: boolean;
-  /** Hard timeout in milliseconds; on expiry the child is killed and the run rejects. */
+  /** In milliseconds. */
   timeout?: number;
 }
 
-/**
- * The subprocess primitive the adapter depends on: run `git` with an **argument array** and resolve
- * its stdout/stderr, or reject with the spawn/exit error. Injectable so tests can supply a stand-in
- * without spawning a real process; the default is `execFile` bound to the `git` binary.
- */
+/** Resolves stdout/stderr or rejects with the spawn/exit error. */
 export type GitRunner = (args: string[], options: RunOptions) => Promise<RunResult>;
 
 const execFileAsync = promisify(execFile);
 
+const COMMIT_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+
+/** A full SHA-1 or SHA-256 commit hash, as git prints it. */
+export function isCommitSha(value: string): boolean {
+  return COMMIT_SHA.test(value);
+}
+
 /**
- * Reject a value that git would parse as an option. `execFile('git', argv)` uses no shell, so there is
- * no shell-injection, but git itself still parses a leading-`-` positional as a flag — so a remote of
- * `--upload-pack=evil`, or a ref/branch/tag of `--output=…`, becomes argument injection (arbitrary
- * command execution via `--upload-pack`/`--receive-pack`). A ref/remote/branch/tag name can never
- * legitimately start with `-`, so we refuse it on the data-flow path *before* it reaches the argv —
- * this is the barrier that severs the injection (and clears CodeQL's second-order alert).
+ * Whether `tag` is reachable from HEAD and comes after `sha`. A tag on `sha` itself doesn't count: running again there
+ * retries that release.
+ */
+export async function isTagAfter(git: Git, tag: string, sha: string, cwd?: string): Promise<boolean> {
+  return (
+    (await git.isAncestor(sha, tag, cwd)) &&
+    !(await git.isAncestor(tag, sha, cwd)) &&
+    (await git.isAncestor(tag, 'HEAD', cwd))
+  );
+}
+
+/**
+ * No shell is involved, but git still parses a leading-`-` positional as a flag, so a remote of `--upload-pack=evil`
+ * is argument injection (RCE). No legitimate ref/remote/branch/tag starts with `-`; refusing it before it reaches the
+ * argv also clears CodeQL's second-order alert.
  */
 function assertNotOption(value: string, kind: string): void {
   if (value.startsWith('-')) {
@@ -64,12 +72,7 @@ function assertNotOption(value: string, kind: string): void {
   }
 }
 
-/**
- * The default {@link GitRunner}: `execFile('git', args)` — an argv array, so no shell, no
- * interpolation. `ignoreOutput` is part of the runner contract (it lets a custom runner discard
- * stdio for the soft exit-code lookups), but the promisified `execFile` always buffers stdout/stderr
- * — bounded by `maxBuffer` — so here we simply ignore the captured output by not reading it.
- */
+/** Ignores `ignoreOutput`: the promisified `execFile` always buffers stdio, bounded by `maxBuffer`. */
 const defaultRunner: GitRunner = async (args, options) => {
   const { stdout, stderr } = await execFileAsync('git', args, {
     cwd: options.cwd,
@@ -79,14 +82,7 @@ const defaultRunner: GitRunner = async (args, options) => {
   return { stdout: stdout.toString(), stderr: stderr.toString() };
 };
 
-/**
- * Subprocess-backed {@link Git}. Every method builds an argv array and hands it to the runner — a git
- * argument is therefore a literal argv slot, never text spliced into a shell command, so a malicious
- * tag/branch/message can't break out into shell execution (the security smell this seam removes).
- *
- * The runner is injected (default: `execFile('git', …)`), so tests assert on the exact argv without
- * spawning git.
- */
+/** Every git argument is a literal argv slot, never spliced into a shell command, so it can't reach a shell. */
 export class GitCli implements Git {
   constructor(private readonly run: GitRunner = defaultRunner) {}
 
@@ -94,7 +90,6 @@ export class GitCli implements Git {
     return cwd ?? process.cwd();
   }
 
-  /** Run git, wrapping any failure in a {@link GitError} that carries the argv, exit code, and stderr. */
   private async exec(args: string[], options: RunOptions): Promise<RunResult> {
     try {
       return await this.run(args, options);
@@ -109,24 +104,21 @@ export class GitCli implements Git {
     }
   }
 
-  /**
-   * Run a "soft" lookup whose non-zero exit is an expected answer (false/absent), not an error.
-   * Returns true on a clean exit, false on a non-zero exit — but a missing `git` binary (ENOENT)
-   * still throws, because that's a configuration failure, not a "no".
-   */
-  private async execSoft(args: string[], options: RunOptions): Promise<boolean> {
+  /** Null on a non-zero exit. */
+  private async runSoft(args: string[], options: RunOptions): Promise<RunResult | null> {
     try {
-      await this.run(args, options);
-      return true;
+      return await this.run(args, options);
     } catch (error) {
       if (isCommandNotFound(error)) {
         throw new GitError(`git binary not found (running: git ${args.join(' ')})`, args, undefined, '');
       }
-      return false;
+      return null;
     }
   }
 
-  // — Queries —
+  private async execSoft(args: string[], options: RunOptions): Promise<boolean> {
+    return (await this.runSoft(args, options)) !== null;
+  }
 
   async isRepository(cwd?: string): Promise<boolean> {
     return this.execSoft(['rev-parse', '--is-inside-work-tree'], { cwd: this.cwd(cwd), ignoreOutput: true });
@@ -142,48 +134,31 @@ export class GitCli implements Git {
     return stdout.trim();
   }
 
+  async isShallow(cwd?: string): Promise<boolean> {
+    const { stdout } = await this.exec(['rev-parse', '--is-shallow-repository'], { cwd: this.cwd(cwd) });
+    return stdout.trim() === 'true';
+  }
+
   async remoteUrl(remote: string, cwd?: string): Promise<string | null> {
     assertNotOption(remote, 'remote');
-    try {
-      const { stdout } = await this.run(['remote', 'get-url', remote], { cwd: this.cwd(cwd) });
-      return stdout.trim();
-    } catch (error) {
-      if (isCommandNotFound(error)) {
-        throw new GitError(
-          'git binary not found (running: git remote get-url)',
-          ['remote', 'get-url', remote],
-          undefined,
-          '',
-        );
-      }
-      // Non-zero exit (e.g. "No such remote") → the remote is simply absent.
-      return null;
-    }
+    return (await this.runSoft(['remote', 'get-url', remote], { cwd: this.cwd(cwd) }))?.stdout.trim() ?? null;
   }
 
   async listTags(opts: GitListTagsOptions = {}): Promise<string[]> {
     const args = ['tag'];
-    if (opts.sort) args.push(`--sort=${opts.sort}`);
+    if (opts.sort) {
+      args.push(`--sort=${opts.sort}`);
+    }
+    if (opts.merged) {
+      assertNotOption(opts.merged, 'ref');
+      args.push(`--merged=${opts.merged}`);
+    }
     const { stdout } = await this.exec(args, { cwd: this.cwd(opts.cwd) });
     return splitLines(stdout);
   }
 
   async describeTags(cwd?: string): Promise<string | null> {
-    try {
-      const { stdout } = await this.run(['describe', '--tags', '--abbrev=0'], { cwd: this.cwd(cwd) });
-      return stdout.trim();
-    } catch (error) {
-      if (isCommandNotFound(error)) {
-        throw new GitError(
-          'git binary not found (running: git describe)',
-          ['describe', '--tags', '--abbrev=0'],
-          undefined,
-          '',
-        );
-      }
-      // Non-zero exit means "no names found, cannot describe anything" → no reachable tag.
-      return null;
-    }
+    return (await this.runSoft(['describe', '--tags', '--abbrev=0'], { cwd: this.cwd(cwd) }))?.stdout.trim() ?? null;
   }
 
   async refExists(ref: string, cwd?: string): Promise<boolean> {
@@ -200,40 +175,74 @@ export class GitCli implements Git {
     return this.execSoft(['merge-base', '--is-ancestor', ancestor, ref], { cwd: this.cwd(cwd), ignoreOutput: true });
   }
 
-  async countCommits(range: string, opts: GitCountCommitsOptions = {}): Promise<number> {
-    assertNotOption(range, 'range');
-    const args = ['rev-list', '--count', range];
-    if (opts.path) args.push('--', opts.path);
-    const { stdout } = await this.exec(args, { cwd: this.cwd(opts.cwd) });
-    return Number.parseInt(stdout.trim(), 10) || 0;
+  async mergeBase(a: string, b: string, cwd?: string): Promise<string | null> {
+    assertNotOption(a, 'ref');
+    assertNotOption(b, 'ref');
+    return (await this.runSoft(['merge-base', a, b], { cwd: this.cwd(cwd) }))?.stdout.trim() || null;
+  }
+
+  async independent(commits: string[], cwd?: string): Promise<string[]> {
+    for (const commit of commits) {
+      assertNotOption(commit, 'ref');
+    }
+    const { stdout } = await this.exec(['merge-base', '--independent', ...commits], { cwd: this.cwd(cwd) });
+    return stdout.split('\n').filter(Boolean);
   }
 
   async log(opts: GitLogOptions): Promise<string> {
-    if (opts.range !== undefined) assertNotOption(opts.range, 'range');
+    if (opts.range !== undefined) {
+      assertNotOption(opts.range, 'range');
+    }
     const args = ['log'];
-    if (opts.format !== undefined) args.push(`--format=${opts.format}`);
-    if (opts.extraArgs) args.push(...opts.extraArgs);
-    if (opts.range !== undefined) args.push(opts.range);
-    if (opts.paths && opts.paths.length > 0) args.push('--', ...opts.paths);
+    if (opts.format !== undefined) {
+      args.push(`--format=${opts.format}`);
+    }
+    if (opts.extraArgs) {
+      args.push(...opts.extraArgs);
+    }
+    if (opts.range !== undefined) {
+      args.push(opts.range);
+    }
+    if (opts.paths && opts.paths.length > 0) {
+      args.push('--', ...opts.paths);
+    }
     const { stdout } = await this.exec(args, { cwd: this.cwd(opts.cwd) });
     return stdout;
   }
 
-  async diffTreeNames(commitSha: string, cwd?: string): Promise<string[]> {
-    assertNotOption(commitSha, 'commit');
-    const { stdout } = await this.exec(['diff-tree', '--no-commit-id', '--name-only', '-r', commitSha], {
-      cwd: this.cwd(cwd),
-    });
-    return splitLines(stdout);
+  async readFileAt(ref: string, file: string, cwd?: string): Promise<string | null> {
+    assertNotOption(ref, 'ref');
+    return (await this.runSoft(['cat-file', 'blob', `${ref}:./${file}`], { cwd: this.cwd(cwd) }))?.stdout ?? null;
+  }
+
+  async lsFiles(opts: GitLsFilesOptions = {}): Promise<string[]> {
+    const args = ['ls-files', '-z'];
+    if (opts.changed) {
+      args.push('--modified', '--others', '--exclude-standard');
+    }
+    if (opts.paths && opts.paths.length > 0) {
+      args.push('--', ...opts.paths);
+    }
+    const { stdout } = await this.exec(args, { cwd: this.cwd(opts.cwd) });
+    return stdout.split('\0').filter((file) => file.length > 0);
+  }
+
+  async isIgnored(file: string, cwd?: string): Promise<boolean> {
+    return this.execSoft(['check-ignore', '-q', '--', file], { cwd: this.cwd(cwd), ignoreOutput: true });
   }
 
   async forEachRef(opts: GitForEachRefOptions): Promise<string[]> {
-    // `format`/`sort` are flag values by design; `pattern` is a positional ref, so guard it like
-    // every other user-controlled positional (a leading-`-` pattern would be read as an option).
-    if (opts.pattern !== undefined) assertNotOption(opts.pattern, 'pattern');
+    // `format`/`sort` are flag values, so only the positional `pattern` needs the guard.
+    if (opts.pattern !== undefined) {
+      assertNotOption(opts.pattern, 'pattern');
+    }
     const args = ['for-each-ref', `--format=${opts.format}`];
-    if (opts.sort) args.push(`--sort=${opts.sort}`);
-    if (opts.pattern) args.push(opts.pattern);
+    if (opts.sort) {
+      args.push(`--sort=${opts.sort}`);
+    }
+    if (opts.pattern) {
+      args.push(opts.pattern);
+    }
     const { stdout } = await this.exec(args, { cwd: this.cwd(opts.cwd) });
     return splitLines(stdout);
   }
@@ -241,42 +250,78 @@ export class GitCli implements Git {
   async remoteBranchExists(remote: string, branch: string, cwd?: string): Promise<boolean> {
     assertNotOption(remote, 'remote');
     assertNotOption(branch, 'branch');
-    // `--end-of-options` terminates option parsing so a remote/branch can never be read as a git
-    // option (e.g. a malicious `--upload-pack=…` → RCE). Belt-and-suspenders with assertNotOption.
-    return this.execSoft(['ls-remote', '--exit-code', '--heads', '--end-of-options', remote, branch], {
+    // `--` is belt-and-suspenders with assertNotOption.
+    return this.execSoft(['ls-remote', '--exit-code', '--heads', '--', remote, branch], {
       cwd: this.cwd(cwd),
       ignoreOutput: true,
     });
   }
 
-  // — Mutations —
+  async remoteTags(remote: string, cwd?: string): Promise<Record<string, string>> {
+    assertNotOption(remote, 'remote');
+    const { stdout } = await this.exec(['ls-remote', '--tags', '--', remote], { cwd: this.cwd(cwd) });
+    const tags: Record<string, string> = {};
+    for (const line of splitLines(stdout)) {
+      const [sha, ref] = line.split('\t');
+      if (!sha || !ref?.startsWith('refs/tags/')) {
+        continue;
+      }
+      const name = ref.slice('refs/tags/'.length);
+      // An annotated tag's peeled `^{}` line names its commit; the plain line names the tag object.
+      if (name.endsWith('^{}')) {
+        tags[name.slice(0, -'^{}'.length)] = sha;
+      } else {
+        tags[name] ??= sha;
+      }
+    }
+    return tags;
+  }
+
+  async hasStagedChanges(cwd?: string): Promise<boolean> {
+    try {
+      await this.exec(['diff', '--cached', '--quiet'], { cwd: this.cwd(cwd), ignoreOutput: true });
+      return false;
+    } catch (error) {
+      if (error instanceof GitError && error.exitCode === 1) {
+        return true;
+      }
+      throw error;
+    }
+  }
 
   async addAll(cwd?: string): Promise<void> {
     await this.exec(['add', '-A'], { cwd: this.cwd(cwd) });
   }
 
   async add(paths: string[], cwd?: string): Promise<void> {
-    // Always an explicit pathspec list after `--`; "stage everything" is the dedicated addAll().
     await this.exec(['add', '--', ...paths], { cwd: this.cwd(cwd) });
   }
 
   async commit(message: string, opts: GitCommitOptions = {}): Promise<void> {
     const args = ['commit', '-m', message];
-    if (opts.skipHooks) args.push('--no-verify');
-    if (opts.paths && opts.paths.length > 0) args.push('--', ...opts.paths);
+    if (opts.skipHooks) {
+      args.push('--no-verify');
+    }
+    if (opts.allowEmpty) {
+      args.push('--allow-empty');
+    }
+    if (opts.paths && opts.paths.length > 0) {
+      args.push('--', ...opts.paths);
+    }
     await this.exec(args, { cwd: this.cwd(opts.cwd) });
   }
 
   async tag(name: string, opts: GitTagOptions = {}): Promise<void> {
     assertNotOption(name, 'tag name');
-    const args = opts.message !== undefined ? ['tag', '-a', name, '-m', opts.message] : ['tag', name];
+    const args = ['tag', ...(opts.force ? ['-f'] : [])];
+    args.push(...(opts.message !== undefined ? ['-a', name, '-m', opts.message] : [name]));
     await this.exec(args, { cwd: this.cwd(opts.cwd) });
   }
 
   async fetch(remote: string, opts: GitFetchOptions = {}): Promise<void> {
     assertNotOption(remote, 'remote');
-    // `--end-of-options`: a remote can never be parsed as a git option (`--upload-pack=…` → RCE).
-    await this.exec(['fetch', '--end-of-options', remote], { cwd: this.cwd(opts.cwd) });
+    const args = ['fetch', ...(opts.prune ? ['--prune'] : []), ...(opts.tags ? ['--tags', '--force'] : [])];
+    await this.exec([...args, '--', remote], { cwd: this.cwd(opts.cwd) });
   }
 
   async checkout(ref: string, opts: GitCheckoutOptions = {}): Promise<void> {
@@ -292,29 +337,46 @@ export class GitCli implements Git {
 
   async status(opts: GitStatusOptions = {}): Promise<string> {
     const args = ['status'];
-    if (opts.porcelain) args.push('--porcelain');
-    if (opts.paths && opts.paths.length > 0) args.push('--', ...opts.paths);
+    if (opts.porcelain) {
+      args.push('--porcelain');
+    }
+    if (opts.paths && opts.paths.length > 0) {
+      args.push('--', ...opts.paths);
+    }
     const { stdout } = await this.exec(args, { cwd: this.cwd(opts.cwd) });
     return stdout;
   }
 
   async push(opts: GitPushOptions): Promise<void> {
     assertNotOption(opts.remote, 'remote');
-    if (opts.ref !== undefined) assertNotOption(opts.ref, 'ref');
+    if (opts.ref !== undefined) {
+      assertNotOption(opts.ref, 'ref');
+    }
     const args = ['push'];
-    if (opts.forceWithLease) args.push('--force-with-lease');
-    else if (opts.force) args.push('--force');
-    if (opts.tags) args.push('--tags');
-    // `--end-of-options`: remote/ref can never be parsed as git options (`--receive-pack=…` → RCE).
+    if (opts.forceWithLease && typeof opts.forceWithLease === 'object') {
+      const { ref, expect } = opts.forceWithLease;
+      assertNotOption(ref, 'lease ref');
+      // An empty or symbolic `expect` changes what git checks (an empty one means "only if absent").
+      if (!isCommitSha(expect)) {
+        throw new GitError(`Refusing to run git: lease expect '${expect}' is not a commit SHA`, [], undefined, '');
+      }
+      args.push(`--force-with-lease=${ref}:${expect}`);
+    } else if (opts.forceWithLease) {
+      args.push('--force-with-lease');
+    } else if (opts.force) {
+      args.push('--force');
+    }
+    if (opts.tags) {
+      args.push('--tags');
+    }
     args.push('--end-of-options', opts.remote);
-    if (opts.ref !== undefined) args.push(opts.ref);
-    // A push can hang on a stalled network forever; a hard timeout preserves the safety the publish
-    // package previously got from its async exec wrapper. execFile kills the child on expiry.
+    if (opts.ref !== undefined) {
+      args.push(opts.ref);
+    }
     await this.exec(args, { cwd: this.cwd(opts.cwd), timeout: opts.timeoutMs ?? DEFAULT_PUSH_TIMEOUT_MS });
   }
 }
 
-/** Trim, split on newlines, and drop empties — the shape git's multi-line list outputs need. */
 function splitLines(output: string): string[] {
   return output
     .split('\n')
@@ -322,7 +384,6 @@ function splitLines(output: string): string[] {
     .filter((line) => line.length > 0);
 }
 
-/** Construct a subprocess-backed {@link Git}. Pass a custom runner to redirect away from `execFile`. */
 export function createGitCli(run?: GitRunner): Git {
   return new GitCli(run);
 }

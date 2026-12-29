@@ -1,29 +1,53 @@
-import type { VersionPackageChangelog } from '@releasekit/core';
-import { assertNotOption, debug, info, sanitizePackageName, success, warn } from '@releasekit/core';
+import type {
+  ChangelogRefsMode,
+  PackageReleaseSettings,
+  VersionOutput,
+  VersionPackageChangelog,
+  VersionPackageUpdate,
+} from '@releasekit/core';
+import {
+  assertNotOption,
+  debug,
+  info,
+  isPrerelease,
+  matchesPackageName,
+  PROJECT_WIDE_HEADING,
+  renderBundledBlocks,
+  renderChangelogBlock,
+  renderChangelogSections,
+  repoUrlFallback,
+  resolvePackageNotes,
+  sanitizePackageName,
+  startsWithPackageName,
+  startsWithVersion,
+  success,
+  unscopedPackageName,
+  warn,
+  writeReleaseNotesFile,
+} from '@releasekit/core';
 import type { GitHubReleaseResult, PipelineContext } from '../types.js';
 import { execCommand, execCommandSafe } from '../utils/exec.js';
-import { isPrerelease } from '../utils/semver.js';
 
 type BodySource = 'auto' | 'releaseNotes' | 'changelog' | 'generated' | 'none';
 
-/**
- * Resolve notes for a given tag based on the `body` config.
- *
- * Resolution order for 'auto':
- *   1. If releaseNotes enabled in notes config → use in-memory release notes from pipeline
- *   2. GitHub's auto-generated notes (--generate-notes flag)
- *
- * Other values:
- *   'releaseNotes' → use in-memory release notes from pipeline (error if not enabled)
- *   'changelog'    → use changelog entries from version output
- *   'generated'    → always --generate-notes
- *   'none'         → no notes body
- */
+interface ReleaseTag {
+  tag: string;
+  /** The update that carries the tag, when only one does. */
+  owner?: VersionPackageUpdate;
+  /** A sync release's tag, or one several updates carry. */
+  shared: boolean;
+  input: VersionOutput;
+  /** Whether tagTemplate uses `${unscopedPackageName}`. */
+  unscopedNames: boolean;
+  githubRelease: PackageReleaseSettings;
+}
+
 function resolveNotes(
   bodySource: BodySource,
-  tag: string,
-  changelogs: VersionPackageChangelog[],
+  release: ReleaseTag,
   releaseNotesEnabled: boolean,
+  changelogFallback: boolean,
+  refs: ChangelogRefsMode,
   pipelineNotes?: Record<string, string>,
 ): { body?: string; useGithubNotes: boolean } {
   if (bodySource === 'none') {
@@ -40,35 +64,43 @@ function resolveNotes(
       return { useGithubNotes: true };
     }
     if (pipelineNotes) {
-      const body = findNotesForTag(tag, pipelineNotes);
-      if (body) return { body, useGithubNotes: false };
+      const body = findNotesForTag(release, pipelineNotes);
+      if (body) {
+        return { body, useGithubNotes: false };
+      }
     }
-    warn('No release notes found in pipeline output, falling back to GitHub auto-notes');
+    warn(`No release notes found for tag ${release.tag}, falling back to GitHub auto-generated notes`);
     return { useGithubNotes: true };
   }
 
   if (bodySource === 'changelog') {
-    const packageBody = formatChangelogForTag(tag, changelogs);
+    const packageBody = formatChangelogForTag(release, refs);
     if (packageBody) {
       return { body: packageBody, useGithubNotes: false };
     }
-    warn('No changelog found for tag, falling back to GitHub auto-notes');
+    warn(`No changelog found for tag ${release.tag}, falling back to GitHub auto-generated notes`);
     return { useGithubNotes: true };
   }
 
-  // 'auto' mode — try release notes, fall back to GitHub auto-generated notes
+  // 'auto'
   if (releaseNotesEnabled && pipelineNotes) {
-    const body = findNotesForTag(tag, pipelineNotes);
-    if (body) return { body, useGithubNotes: false };
-    warn(`Release notes configured but no content found for tag ${tag}, falling back to GitHub auto-generated notes`);
+    const body = findNotesForTag(release, pipelineNotes);
+    if (body) {
+      return { body, useGithubNotes: false };
+    }
   }
 
+  const changelogBody = changelogFallback
+    ? formatChangelogForTag(release, refs, withoutPlaceholders(release.input.changelogs))
+    : undefined;
+  if (changelogBody) {
+    if (releaseNotesEnabled) {
+      warn(`No release notes found for tag ${release.tag}, falling back to its changelog`);
+    }
+    return { body: changelogBody, useGithubNotes: false };
+  }
+  warn(`No release notes or changelog match tag ${release.tag}, falling back to GitHub auto-generated notes`);
   return { useGithubNotes: true };
-}
-
-/** Check if a tag is version-only (e.g., "v1.0.0") vs package-specific (e.g., "pkg@v1.0.0"). */
-function isVersionOnlyTag(tag: string): boolean {
-  return /^v?\d+\.\d+\.\d+/.test(tag);
 }
 
 interface TagResolution {
@@ -76,106 +108,143 @@ interface TagResolution {
   version: string;
 }
 
-/** Match a tag against a list of package names, handling three formats:
- *  - Raw:           "@scope/pkg@v1.0.0"  (unsanitized name, "@" separator — no tagTemplate)
- *  - Sanitized "@": "scope-pkg@v1.0.0"   (sanitized name, "@" separator — tagTemplate "${packageName}@v${version}")
- *  - Sanitized "-": "scope-pkg-v1.0.0"   (sanitized name, "-" separator — tagTemplate "${packageName}-${version}")
- *
- *  Checked in that order; for unscoped names the sanitized-"@" form collapses to the raw form.
- *  Sorts by sanitized name length (longest first) to resolve prefix ambiguity.
+/**
+ * Finds the package whose name, followed by "@" or "-", starts the tag. The longest name wins, so "pkg-utils-v1.0.0"
+ * is pkg-utils's, not pkg's; on a tie, a full name beats a sanitized one, which beats an unscoped one.
  */
-function resolveTagPackage(tag: string, packageNames: string[]): TagResolution | null {
-  const sorted = [...packageNames].sort((a, b) => sanitizePackageName(b).length - sanitizePackageName(a).length);
-  for (const packageName of sorted) {
-    // Raw, unsanitized name: "@scope/pkg@v1.0.0"
-    const atPrefix = `${packageName}@`;
-    if (tag.startsWith(atPrefix)) {
-      return { packageName, version: tag.slice(atPrefix.length) };
+function resolveTagPackage(tag: string, packageNames: string[], unscopedNames: boolean): TagResolution | null {
+  let best: { resolution: TagResolution; length: number; rank: number } | null = null;
+  for (const packageName of packageNames) {
+    const names = [packageName, sanitizePackageName(packageName)];
+    if (unscopedNames) {
+      names.push(unscopedPackageName(packageName));
     }
-    const sanitized = sanitizePackageName(packageName);
-    // Sanitized name + "@" separator: "scope-pkg@v1.0.0". Produced when `tagTemplate` is
-    // "${packageName}@v${version}" and the name is scoped — the template sanitizes the name into
-    // the tag, so neither the raw-"@" nor the sanitized-"-" branch matches it. (For unscoped names
-    // `sanitized` equals `packageName`, so this collapses to `atPrefix` above.)
-    const sanitizedAtPrefix = `${sanitized}@`;
-    if (sanitizedAtPrefix !== atPrefix && tag.startsWith(sanitizedAtPrefix)) {
-      const versionPart = tag.slice(sanitizedAtPrefix.length);
-      if (/^v?\d/.test(versionPart)) {
-        return { packageName, version: versionPart };
+    for (const [rank, name] of names.entries()) {
+      if (best && (name.length < best.length || (name.length === best.length && rank >= best.rank))) {
+        continue;
       }
-    }
-    // Sanitized name + "-" separator: "scope-pkg-v1.0.0"
-    const dashPrefix = `${sanitized}-`;
-    if (tag.startsWith(dashPrefix)) {
-      const versionPart = tag.slice(dashPrefix.length);
-      if (/^v?\d/.test(versionPart)) {
-        return { packageName, version: versionPart };
+      for (const separator of ['@', '-']) {
+        const prefix = `${name}${separator}`;
+        if (!tag.startsWith(prefix)) {
+          continue;
+        }
+        const version = tag.slice(prefix.length);
+        // "<full name>@" is the package's own tag whatever follows it.
+        if ((rank === 0 && separator === '@') || startsWithVersion(version)) {
+          best = { resolution: { packageName, version }, length: name.length, rank };
+        }
       }
     }
   }
-  return null;
+  return best?.resolution ?? null;
 }
 
-/** Extract title for GitHub release name using the original (unsanitized) package name.
- * - "@releasekit/version" matched from "releasekit-version-v0.4.1" → e.g. "@releasekit/version: v0.4.1"
- * - "@releasekit/release@v0.3.0"                                   → e.g. "@releasekit/release: v0.3.0"
- * - "v0.3.0"                                                        → "v0.3.0"
- *
- * @param packageNames - deduplicated union of changelog package names and release notes keys
- */
-function getTitleFromTag(tag: string, packageNames: string[], titleTemplate: string): string {
+/** Titles use the unsanitized package name, e.g. "releasekit-version-v0.4.1" → "@releasekit/version: v0.4.1". */
+function getTitleFromTag(
+  tag: string,
+  owner: VersionPackageUpdate | undefined,
+  packageNames: string[],
+  titleTemplate: string,
+  unscopedNames: boolean,
+): string {
   const applyTemplate = (packageName: string, version: string): string =>
     titleTemplate.replace(/\$\{packageName\}/g, packageName).replace(/\$\{version\}/g, version);
 
-  if (packageNames.length > 0) {
-    const resolved = resolveTagPackage(tag, packageNames);
-    if (resolved) return applyTemplate(resolved.packageName, resolved.version);
+  if (owner && startsWithPackageName(tag, owner.packageName)) {
+    const withV = `v${owner.newVersion}`;
+    // The v must follow a separator: 'pkg-dev1.2.3' has no v prefix.
+    const tagHasV = tag.endsWith(withV) && !/[a-z0-9]/i.test(tag.charAt(tag.length - withV.length - 1));
+    return applyTemplate(owner.packageName, tagHasV ? withV : owner.newVersion);
   }
-  // Fallback: try splitting on last @ for unsanitized "pkg@version" tags
+  if (packageNames.length > 0) {
+    const resolved = resolveTagPackage(tag, packageNames, unscopedNames);
+    if (resolved) {
+      return applyTemplate(resolved.packageName, resolved.version);
+    }
+  }
   const atIndex = tag.lastIndexOf('@');
-  if (atIndex === -1) return tag;
+  if (atIndex === -1) {
+    return tag;
+  }
   return applyTemplate(tag.slice(0, atIndex), tag.slice(atIndex + 1));
 }
 
-/** Match a tag to a package name in the notes map. */
-function findNotesForTag(tag: string, notes: Record<string, string>): string | undefined {
-  const resolved = resolveTagPackage(tag, Object.keys(notes));
-  if (resolved) {
-    const body = notes[resolved.packageName];
-    if (body?.trim()) return body;
+/**
+ * Returns the only filled key among the changelogs that record the tag. Older input without changelog tags falls back
+ * to the owning update's package, then the package the tag names, then (for a shared or version-only tag) the only
+ * filled key, unless that package has a different tag.
+ */
+function resolveTagKey(
+  { tag, owner, shared, input, unscopedNames }: ReleaseTag,
+  keys: string[],
+  filled: string[],
+): string | undefined {
+  if (input.changelogs.some((c) => c.tag !== undefined)) {
+    const tagged = input.changelogs.filter((c) => c.tag === tag && filled.includes(c.packageName));
+    return tagged.length === 1 ? tagged[0]?.packageName : undefined;
   }
-  // Single-package fallback for version-only tags (e.g., "v1.0.0")
-  const entries = Object.values(notes).filter((b) => b.trim());
-  if (entries.length === 1 && isVersionOnlyTag(tag)) return entries[0];
-  return undefined;
+  if (owner) {
+    return keys.includes(owner.packageName) ? owner.packageName : undefined;
+  }
+  const parsed = resolveTagPackage(tag, keys, unscopedNames)?.packageName;
+  if (parsed !== undefined) {
+    return parsed;
+  }
+  const sole = filled.length === 1 ? filled[0] : undefined;
+  if (sole === undefined || input.updates.some((u) => u.packageName === sole && u.tag && u.tag !== tag)) {
+    return undefined;
+  }
+  return shared || startsWithVersion(tag) ? sole : undefined;
 }
 
-/**
- * Find the changelog for a given tag and format its entries as markdown.
- */
-function formatChangelogForTag(tag: string, changelogs: VersionPackageChangelog[]): string | undefined {
-  if (changelogs.length === 0) return undefined;
-
-  const resolved = resolveTagPackage(
-    tag,
-    changelogs.map((c) => c.packageName),
+function findNotesForTag(release: ReleaseTag, notes: Record<string, string>): string | undefined {
+  const keys = Object.keys(notes);
+  const key = resolveTagKey(
+    release,
+    keys,
+    keys.filter((name) => notes[name]?.trim()),
   );
+  return key === undefined || !notes[key]?.trim() ? undefined : notes[key];
+}
 
-  let target: VersionPackageChangelog | undefined;
-  if (resolved) {
-    target = changelogs.find((c) => c.packageName === resolved.packageName);
-  } else if (changelogs.length === 1 && isVersionOnlyTag(tag)) {
-    target = changelogs[0];
+/** Drops the `Update version to X` entry the version step writes for a package with no changes of its own. */
+function withoutPlaceholders(changelogs: VersionPackageChangelog[]): VersionPackageChangelog[] {
+  return changelogs.map((c) => ({
+    ...c,
+    entries: c.entries.filter((e) => !e.synthetic && e.description !== `Update version to ${c.version}`),
+  }));
+}
+
+function formatChangelogForTag(
+  release: ReleaseTag,
+  refs: ChangelogRefsMode,
+  changelogs: VersionPackageChangelog[] = release.input.changelogs,
+): string | undefined {
+  const resolved = changelogs.map((changelog) => ({
+    changelog,
+    ...resolvePackageNotes(release.input, changelog, release.githubRelease),
+  }));
+  const hasNotes = ({ changelog, projectWide, bundled }: (typeof resolved)[number]) =>
+    changelog.entries.length > 0 || projectWide.length > 0 || bundled.length > 0;
+  // A package with only a placeholder of its own still gets a body from its project-wide or bundled sections.
+  const key = resolveTagKey(
+    release,
+    changelogs.map((c) => c.packageName),
+    resolved.filter(hasNotes).map((r) => r.changelog.packageName),
+  );
+  const target = resolved.find((r) => r.changelog.packageName === key);
+  if (!target || !hasNotes(target)) {
+    return undefined;
   }
+  const { changelog, projectWide, bundled } = target;
 
-  if (!target || target.entries.length === 0) return undefined;
-
-  const lines: string[] = [];
-  for (const entry of target.entries) {
-    const scope = entry.scope ? `**${entry.scope}:** ` : '';
-    lines.push(`- ${scope}${entry.description}`);
+  const repoUrl = changelog.repoUrl ?? repoUrlFallback(release.input.changelogs);
+  const blocks = renderChangelogSections(changelog.entries, 3, refs, repoUrl);
+  if (projectWide.length > 0) {
+    blocks.push(renderChangelogBlock(PROJECT_WIDE_HEADING, 3, projectWide, refs, repoUrl));
   }
-  return lines.join('\n');
+  blocks.push(...renderBundledBlocks(bundled, 3, refs, repoUrl));
+  return blocks.join('\n\n');
 }
 
 /** Error strategy: CATCHES per-tag. Non-critical. */
@@ -188,13 +257,8 @@ export async function runGithubReleaseStage(ctx: PipelineContext): Promise<void>
     return;
   }
 
-  // Filter baseline tags out of the candidate set. Baselines are pushed alongside consumer
-  // tags but are an internal source-branch marker, not a consumer-facing release point, so
-  // they shouldn't get a GitHub Release. The fallback to ctx.input.tags is preserved for
-  // callers that bypass the git-commit stage and don't pre-populate output.git.tags.
-  const baselineSet = new Set(ctx.input.baselineTags ?? []);
-  const candidateTags = output.git.tags.length > 0 ? output.git.tags : ctx.input.tags;
-  const tags = candidateTags.filter((tag) => !baselineSet.has(tag));
+  // ctx.input.tags covers callers that bypass the git-commit stage and don't populate output.git.tags.
+  const tags = output.git.tags.length > 0 ? output.git.tags : ctx.input.tags;
 
   if (tags.length === 0) {
     info('No tags available for GitHub release');
@@ -202,16 +266,28 @@ export async function runGithubReleaseStage(ctx: PipelineContext): Promise<void>
   }
 
   const firstTag = tags[0];
-  if (!firstTag) return;
+  if (!firstTag) {
+    return;
+  }
   const tagsToRelease = config.githubRelease.perPackage ? tags : [firstTag];
+  // One release for several tags would carry only the first tag's changelog.
+  const changelogFallback = tagsToRelease.length === tags.length;
 
   const skipPackages = config.githubRelease.skipPackages ?? [];
+  const syncTag = ctx.input.updates.length > 0 && ctx.input.updates.every((u) => !u.tag);
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: matching the literal tag-template variable
+  const unscopedNames = config.tagTemplate?.includes('${unscopedPackageName}') ?? false;
+  const titlePackageNames = [
+    ...new Set([...ctx.input.changelogs.map((c) => c.packageName), ...Object.keys(ctx.releaseNotes ?? {})]),
+  ];
+  // A skipPackages entry may be sanitized, so the tag is matched against the real names first.
+  const skipCandidates = [
+    ...new Set([...ctx.input.updates.map((u) => u.packageName), ...titlePackageNames, ...skipPackages]),
+  ];
 
   for (const tag of tagsToRelease) {
-    // Argument-injection guard (defense-in-depth): the git stage creates the tag first and already
-    // rejects a leading `-`, but reject here too so a `-`-prefixed tag can never reach the `gh` argv
-    // (cobra would parse it as a flag, e.g. -R/--repo). Non-critical per the per-tag error strategy —
-    // record the failure and move on rather than aborting the whole stage.
+    // Defense-in-depth against argument injection: the git stage already rejects a leading `-`, but a
+    // `-`-prefixed tag must never reach the `gh` argv, where cobra would parse it as a flag (e.g. -R/--repo).
     try {
       assertNotOption(tag, 'tag');
     } catch (error) {
@@ -227,28 +303,27 @@ export async function runGithubReleaseStage(ctx: PipelineContext): Promise<void>
       continue;
     }
 
-    // Skip GitHub release creation when the package is listed in githubRelease.skipPackages.
-    // Tags are still created (needed for changelog range detection on the next release) and
-    // npm publish still runs — only the `gh release create` call is skipped.
+    const owners = ctx.input.updates.filter((u) => u.tag === tag);
+    const owner = owners.length === 1 ? owners[0] : undefined;
+
+    // Tags are still created (the next release's changelog range needs them) and npm publish still runs.
     if (skipPackages.length > 0) {
-      const resolved = resolveTagPackage(tag, skipPackages);
-      if (resolved) {
-        debug(`Skipping GitHub release for ${resolved.packageName} (listed in githubRelease.skipPackages)`);
+      const tagPackage = owner?.packageName ?? resolveTagPackage(tag, skipCandidates, unscopedNames)?.packageName;
+      const skipped = tagPackage && skipPackages.find((name) => matchesPackageName(name, tagPackage));
+      if (skipped) {
+        debug(`Skipping GitHub release for ${skipped} (listed in githubRelease.skipPackages)`);
         continue;
       }
     }
 
-    // Determine if this is a pre-release
-    // Limit tag length and use safer regex to prevent ReDoS
+    // Bounded length and quantifiers guard against ReDoS.
     const MAX_TAG_LENGTH = 1000;
     const truncatedTag = tag.length > MAX_TAG_LENGTH ? tag.slice(0, MAX_TAG_LENGTH) : tag;
     const versionMatch = truncatedTag.match(/(\d{1,20}\.\d{1,20}\.\d{1,20}(?:[-+.]?[a-zA-Z0-9.-]{0,100})?)$/);
     const version = versionMatch?.[1] ?? '';
     const isPreRel =
       config.githubRelease.prerelease === 'auto'
-        ? version
-          ? isPrerelease(version)
-          : false
+        ? Boolean(version) && isPrerelease(version)
         : config.githubRelease.prerelease;
 
     const result: GitHubReleaseResult = {
@@ -259,11 +334,10 @@ export async function runGithubReleaseStage(ctx: PipelineContext): Promise<void>
     };
 
     const ghArgs = ['release', 'create', tag];
-    const titlePackageNames = [
-      ...ctx.input.changelogs.map((c) => c.packageName),
-      ...(ctx.releaseNotes ? Object.keys(ctx.releaseNotes) : []),
-    ];
-    ghArgs.push('--title', getTitleFromTag(tag, [...new Set(titlePackageNames)], config.githubRelease.titleTemplate));
+    ghArgs.push(
+      '--title',
+      getTitleFromTag(tag, owner, titlePackageNames, config.githubRelease.titleTemplate, unscopedNames),
+    );
 
     if (config.githubRelease.draft) {
       ghArgs.push('--draft');
@@ -273,23 +347,27 @@ export async function runGithubReleaseStage(ctx: PipelineContext): Promise<void>
       ghArgs.push('--prerelease');
     }
 
-    // Resolve notes for this tag
-    // releaseNotesEnabled = whether we have any release notes content from the notes pipeline
     const releaseNotesEnabled = !!(ctx.releaseNotes && Object.keys(ctx.releaseNotes).length > 0);
     const { body, useGithubNotes } = resolveNotes(
       config.githubRelease.body,
-      tag,
-      ctx.input.changelogs,
+      {
+        tag,
+        owner,
+        shared: owners.length > 1 || (owners.length === 0 && syncTag),
+        input: ctx.input,
+        unscopedNames,
+        githubRelease: config.githubRelease,
+      },
       releaseNotesEnabled,
+      changelogFallback,
+      config.changelogRefs,
       ctx.releaseNotes,
     );
-    if (body) {
-      ghArgs.push('--notes', body);
-    } else if (useGithubNotes) {
+    if (!body && useGithubNotes) {
       ghArgs.push('--generate-notes');
     }
 
-    // Check if GitHub release already exists before creating
+    // Leave an existing release alone so re-runs stay idempotent.
     if (!dryRun) {
       const viewResult = await execCommandSafe('gh', ['release', 'view', tag], { dryRun: false });
       if (viewResult.exitCode === 0) {
@@ -300,7 +378,15 @@ export async function runGithubReleaseStage(ctx: PipelineContext): Promise<void>
       }
     }
 
+    let notesFile: ReturnType<typeof writeReleaseNotesFile> | undefined;
     try {
+      if (body) {
+        notesFile = writeReleaseNotesFile(body);
+        if (notesFile.truncated) {
+          warn(`Release body for ${tag} is over GitHub's 125,000-character limit, truncated it`);
+        }
+        ghArgs.push('--notes-file', notesFile.path);
+      }
       const execResult = await execCommand('gh', ghArgs, {
         dryRun,
         label: `gh release create ${tag}`,
@@ -317,6 +403,8 @@ export async function runGithubReleaseStage(ctx: PipelineContext): Promise<void>
     } catch (error) {
       result.reason = error instanceof Error ? error.message : String(error);
       warn(`Failed to create GitHub release for ${tag}: ${result.reason}`);
+    } finally {
+      notesFile?.cleanup();
     }
 
     ctx.output.githubReleases.push(result);

@@ -15,16 +15,17 @@ A conceptual overview for contributors and users evaluating ReleaseKit.
 │  └─────────┘   └───────┘   └─────────────────┘  │
 │      ↓             ↓               ↓             │
 │  semver bump   changelog     git tag + npm       │
-│  + VersionOutput  + release   + GitHub release   │
-│                   notes       + crates.io        │
+│  + VersionOutput  + release   + crates.io        │
+│                   notes       + pub.dev          │
+│                               + GitHub release   │
 └─────────────────────────────────────────────────┘
 ```
 
-**version** reads git history since the last tag, applies conventional commit rules, and computes the next semver for each package. It writes updated `package.json`/`Cargo.toml` files and emits a `VersionOutput` JSON object.
+**version** reads each package's commits since its last release in `releasekit.versions.json`, applies conventional commit rules, and computes the next semver for each package. It writes updated `package.json`, `Cargo.toml` and `pubspec.yaml` files and emits a `VersionOutput` JSON object.
 
-**notes** consumes `VersionOutput` and renders the `CHANGELOG.md` plus per-release notes (the GitHub release body, or optional per-version files) via Liquid/Handlebars/EJS templates. LLM enhancement is an optional pass inside this stage.
+**notes** consumes `VersionOutput` and renders the `CHANGELOG.md` plus per-release notes (the GitHub release body, or optional per-version files) via Liquid/Handlebars/EJS templates. An optional LLM pass inside this stage shapes the release notes; the changelog never goes through it.
 
-**publish** consumes the same `VersionOutput` and runs: git commit, git tag, `npm publish`, `cargo publish`, post-publish verification, git push, and GitHub Release creation — in that order.
+**publish** consumes the same `VersionOutput`. It prepares files, creates the commit and tags locally, publishes to npm, crates.io, and pub.dev, then pushes and creates GitHub Releases. The order depends on the mode — see [Publish order and partial failure](#publish-order-and-partial-failure).
 
 ### The `VersionOutput` shape
 
@@ -39,7 +40,7 @@ A conceptual overview for contributors and users evaluating ReleaseKit.
       "packageName": "@scope/core",
       "version": "1.2.3",
       "previousVersion": "v1.2.2",
-      "revisionRange": "v1.2.2..HEAD",
+      "revisionRange": "3f2a9c1e..HEAD",
       "repoUrl": "https://github.com/org/repo",
       "entries": [
         { "type": "added", "description": "New feature" },
@@ -54,15 +55,13 @@ A conceptual overview for contributors and users evaluating ReleaseKit.
 
 `updates` is the list of packages that received a bump. Both `notes` and `publish` consume it directly; when using the programmatic API there is no JSON round-trip.
 
+`additionalFiles`, when present, lists the other files `version` wrote, such as the `Cargo.toml` of a non-releasing crate that depends on a releasing crate. `publish` commits them with the bumped manifests.
+
 ---
 
 ## Why three separate CLIs
 
-Each package — `@releasekit/version`, `@releasekit/notes`, `@releasekit/publish` — is a standalone CLI that reads from stdin or a file and writes to stdout or disk. They can be piped together:
-
-```
-releasekit-version --json | releasekit-notes | releasekit-publish
-```
+Each package — `@releasekit/version`, `@releasekit/notes`, `@releasekit/publish` — is a standalone CLI that reads from stdin or a file and writes to stdout or disk. They chain through a `VersionOutput` file; see [Chaining `version`, `notes`, and `publish`](./cli.md#chaining-version-notes-and-publish).
 
 `@releasekit/release` is orchestration sugar: it calls each tool's API directly (no subprocesses) and passes the typed `VersionOutput` through without serialising to JSON. A team that only wants changelog generation can install `@releasekit/notes` alone.
 
@@ -70,17 +69,19 @@ releasekit-version --json | releasekit-notes | releasekit-publish
 
 ## What is "a release"
 
-The atomic unit: a version bump + changelog entry + git commit + git tag + registry publish + GitHub Release. For monorepos this is per-package by default. Setting `version.sync: true` moves all packages to the same version. Each package can have its own tag template via `version.tagTemplate`.
+The atomic unit: a version bump + changelog entry + git commit + git tag + registry publish + GitHub Release. In a monorepo every package shares one version by default (`version.sync: true`); `version.sync: false` releases each package on its own version. `version.tagTemplate` sets the tag format.
 
 ---
 
-## Tags as source of truth
+## The version record
 
-Git tags mark what was last released. Conventional commits between the last tag and `HEAD` determine the next version bump. There are no version files to keep in sync — the tag *is* the current version baseline. This means:
+`releasekit.versions.json` records each package's version and the commit its last release was computed at. Conventional commits in the package's paths after that commit determine the next bump; commits that change the record are release bookkeeping and don't count, and a stable release after prereleases counts from the last stable release. Tags name releases but don't decide versions. This means:
 
-- A shallow clone (`fetch-depth: 1`) will produce wrong results; always use `fetch-depth: 0`.
-- Deleting or moving a tag manually changes what ReleaseKit sees as the baseline.
-- `version.packageSpecificTags: true` creates per-package tags (e.g. `@scope/core@1.2.3`) instead of a single repo-wide tag.
+- A shallow clone fails the version step; always use `fetch-depth: 0`.
+- Editing an entry declares that version released at that commit.
+- A package without an entry starts from its manifest and counts its whole history.
+- A project without `releasekit.versions.json` fails the version step. `releasekit init` writes it, with an entry for each package it finds a release tag for.
+- `version.packageSpecificTags: true` creates per-package tags (e.g. `scope-core@v1.2.3`) instead of a single repo-wide tag.
 
 ### Pre-1.0 breaking changes
 
@@ -98,13 +99,13 @@ How and when releases are delivered. Configure under `ci.releaseStrategy`.
 | `manual` | Human-triggered only (`workflow_dispatch`) |
 | `standing-pr` | Changes accumulate in a bot-maintained release PR; merged when ready |
 
-See [CI setup](../packages/release/docs/ci-setup.md) for full workflow YAML, prerequisites, and the standing-PR lifecycle.
+See [CI setup](../packages/release/docs/ci-setup.md) for prerequisites and the standing-PR lifecycle, and [`examples/`](../examples/README.md) for the workflows.
 
 ---
 
 ## Release triggers
 
-How the bump type is determined. Configure under `ci.releaseTrigger`.
+How the bump type is determined. Configure under `ci.releaseTrigger`. `releasekit release` and `releasekit gate` apply it to the merged PR the pushed commit came from; see [Merged-PR labels](./cli.md#merged-pr-labels).
 
 **`commit`** — Conventional commits drive the bump automatically. Every merge can produce a release. Use the `release:skip` label to suppress a release on a specific PR.
 
@@ -129,15 +130,15 @@ Past "everything moves together," ReleaseKit separates three concerns: **explici
 
 ## LLM enhancement
 
-LLM processing is an optional pass inside the **notes** stage only. It never blocks publish on failure — if an LLM call errors, the pipeline logs a warning and continues with ungrouped output.
+LLM processing is an optional pass inside the **notes** stage only. A failed LLM step warns and never blocks publish, with one exception: a direct release fails before it writes anything if `llm.model` is missing ([ADR-0006](./adr/0006-check-llm-model-when-the-llm-runs.md)). See [Error handling and fallback](../packages/notes/docs/llm-release-notes.md#error-handling-and-fallback).
 
 Available tasks:
 
 | Task | What it does |
 |---|---|
 | `enhance` | Rewrites each entry description to be clearer |
-| `summarize` | Generates a one-paragraph release summary |
-| `categorize` | Groups entries into semantic categories (Breaking, New, Changed, Fixed, Developer) |
+| `summarize` | Generates a release summary of 2-3 sentences |
+| `categorize` | Groups entries into semantic categories (New, Changed, Fixed, Developer); breaking entries lead under Breaking |
 | `releaseNotes` | Generates full prose release notes for the GitHub Release body |
 
 Supported providers: OpenAI, Anthropic, Ollama (local), and any OpenAI-compatible endpoint. All LLM config lives under `notes.releaseNotes.llm` in `releasekit.config.json`.
@@ -146,45 +147,61 @@ Supported providers: OpenAI, Anthropic, Ollama (local), and any OpenAI-compatibl
 
 ## Mixed monorepos
 
-npm and Rust packages can coexist in a single repo under a single config. The version, notes, and publish stages are all package-manager aware:
+npm, Rust and Dart packages can coexist in a single repo under a single config. The version, notes, and publish stages are all package-manager aware:
 
-- `version.cargo.paths` lists directories containing `Cargo.toml` files (auto-detected by default).
-- `publish.cargo.enabled` must be set to `true` — it defaults to `false` to avoid accidental crates.io publishes.
-- `publish.npm.enabled` defaults to `true`.
+- Crates are discovered from their `Cargo.toml` files and Dart packages from their `pubspec.yaml`. `version.cargo.paths` and `version.pub.paths` point each package at a manifest elsewhere, relative to the package.
+- `publish.npm.enabled`, `publish.cargo.enabled` and `publish.pub.enabled` all default to `true`; set one to `false` to version and tag without publishing ([ADR-0004](./adr/0004-ecosystem-enablement-detection-enables-config-opts-out.md)).
 
-Each Rust crate appears as a named entry in `VersionOutput.updates` alongside npm packages; the publish pipeline runs `cargo publish` per-crate after npm.
+Each crate and Dart package appears as a named entry in `VersionOutput.updates` alongside npm packages. Within a publish step the registries run in order: npm, then crates.io, then pub.dev.
 
 ---
 
-## Idempotency guarantees
+## Publish order and partial failure
 
-The publish stage is safe to retry after a partial failure:
+Direct `release` computes versions in memory, then runs the scope, skip-pattern, and minimum-change guards. It writes manifests, then changelogs, and only then starts publish.
 
-- Packages already at the target version on the registry are skipped.
-- Git tags that already exist are not recreated (the commit is still pushed if missing).
-- GitHub Releases that already exist for a tag are not duplicated.
+Publish always prepares first (copy files, rewrite `Cargo.toml`, sync `Cargo.lock`) and creates the release commit and **every tag locally, before any registry publish**. In standing-PR mode the squash merge already put that commit on the remote, so publish only creates tags.
 
-The pipeline is **fail-fast** within a single run: the first registry failure stops immediately and defers the git push, so the version commit and tag remain local until the issue is fixed and the command is retried.
+The run is **fail-fast**: the first registry failure stops the pipeline.
+
+**Batch mode** — no update carries its own `tag` (sync with one shared tag):
+
+1. Publish npm, then crates.io, then pub.dev.
+2. Verify. Verification only warns.
+3. Only if every publish succeeded: push the branch, then the tags, then create GitHub Releases.
+
+Nothing is pushed on failure. In direct mode the version bump is **not** on `main`. Packages that already published stay on the registry. Re-run; those versions are skipped. Do not delete a tag for a version that was published.
+
+**Per-package mode** — any update has a `tag` (async, groups, or sync with `packageSpecificTags`):
+
+For each update: publish that package (npm, then crates.io, then pub.dev) → verify → push the branch → push its tag. GitHub Releases are created only after every package succeeds.
+
+On failure, earlier packages' tags **and the release commit are already on the remote**, and no package has a GitHub Release. Do not delete those tags. Roll forward with the next release.
+
+**Standing-PR mode** uses the same batch or per-package publish, but the version commit is already on `main` from the merge. Recover with the `release:retry` label on the merged standing PR (or `standing-pr publish --pr` from its merge commit). Do not delete a tag whose version was published.
+
+Already-published versions are skipped on a later run. A local tag that points at the current commit is not recreated, and an existing GitHub Release for a tag is not duplicated. A retry never reverts a commit or deletes a tag.
 
 ---
 
 ## Mental model summary
 
-Given the git tags, the commits since the last tag, and `releasekit.config.json`, ReleaseKit:
+Given `releasekit.versions.json`, the commits since each package's last release, and `releasekit.config.json`, ReleaseKit:
 
 1. Computes the next semver for each package from conventional commits (or a forced `--bump`).
 2. Writes updated manifest files and emits `VersionOutput`.
-3. Renders changelogs and optional release notes from `VersionOutput`, optionally passing them through an LLM.
-4. Creates a git commit and tags, pushes to the remote, publishes each package to npm and/or crates.io, verifies the publish, and creates a GitHub Release.
+3. Renders changelogs and optional release notes from `VersionOutput`, optionally passing the release notes through an LLM.
+4. Publishes, then pushes and creates GitHub Releases, in the order in [Publish order and partial failure](#publish-order-and-partial-failure). Tags are created locally before publishing and pushed only after a clean publish (once, at the end, in batch mode; after each package in per-package mode).
 
-If the head commit message matches a skip pattern (default: `chore: release `), ReleaseKit exits early so that its own release commits do not trigger an infinite loop. If there are no releasable commits since the last tag, it exits with code 0 and skips all remaining steps.
+If there are no releasable commits since the last release, or the head commit's subject matches [`release.ci.skipPatterns`](./configuration.md#releaseci), ReleaseKit exits with code 0 and skips the remaining steps.
 
 ---
 
 ## Further reading
 
 - [docs/configuration.md](./configuration.md) — full config reference
-- [CI setup](../packages/release/docs/ci-setup.md) — workflow YAML, label setup, OIDC, standing PR
+- [CI setup](../packages/release/docs/ci-setup.md) — how each CI setup works, including the standing PR
+- [CI examples](../examples/README.md) — the workflows, validated in CI
 - [@releasekit/version README](../packages/version/README.md) — versioning strategies, JSON output schema
 - [@releasekit/notes README](../packages/notes/README.md) — changelog modes, templates, LLM tasks
 - [@releasekit/publish README](../packages/publish/README.md) — npm/cargo/GitHub Release config

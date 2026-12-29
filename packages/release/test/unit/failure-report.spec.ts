@@ -32,6 +32,7 @@ function versionOutputFor(
 function npmResult(partial: Partial<PublishResult> & { packageName: string; version: string }): PublishResult {
   return {
     registry: 'npm',
+    updatePackageName: partial.packageName,
     success: true,
     skipped: false,
     ...partial,
@@ -62,7 +63,7 @@ describe('buildLedger', () => {
       npmResult({ packageName: '@scope/a', version: '1.0.0', success: true }),
       npmResult({ packageName: '@scope/b', version: '1.0.0', success: true, alreadyPublished: true }),
       npmResult({ packageName: '@scope/c', version: '1.0.0', success: false, reason: 'npm 403 Forbidden' }),
-      // @scope/d has no result entry — the pipeline never reached it.
+      // @scope/d has no result entry - the pipeline never reached it.
     ]);
 
     const ledger = buildLedger(versionOutput, publishOutput);
@@ -99,10 +100,38 @@ describe('buildLedger', () => {
       npmResult({ packageName: '@scope/a', version: '1.0.0', success: true, alreadyPublished: true }),
     ]);
     publishOutput.cargo = [
-      { packageName: '@scope/a', version: '1.0.0', registry: 'cargo', success: false, skipped: false, reason: 'boom' },
+      {
+        packageName: '@scope/a',
+        updatePackageName: '@scope/a',
+        version: '1.0.0',
+        registry: 'cargo',
+        success: false,
+        skipped: false,
+        reason: 'boom',
+      },
     ];
     const ledger = buildLedger(versionOutput, publishOutput);
     expect(ledger[0]?.status).toBe('failed');
+  });
+
+  it("should match a hybrid package's pub.dev result by its update's name", () => {
+    const versionOutput = versionOutputFor([{ name: 'my-package', version: '1.0.0' }]);
+    const publishOutput = publishOutputFor([npmResult({ packageName: 'my-package', version: '1.0.0' })]);
+    publishOutput.pub = [
+      {
+        packageName: 'my_package',
+        updatePackageName: 'my-package',
+        version: '1.0.0',
+        registry: 'pub',
+        success: false,
+        skipped: false,
+        reason: 'boom',
+      },
+    ];
+
+    expect(buildLedger(versionOutput, publishOutput)).toEqual([
+      { packageName: 'my-package', version: '1.0.0', status: 'failed', registry: 'pub', detail: 'boom' },
+    ]);
   });
 });
 
@@ -137,7 +166,6 @@ describe('renderFailureReport', () => {
       recovery: { mode: 'standing-pr', standingPrNumber: 42 },
     });
     expect(parseFailureReportData(body)).toEqual({ label: 'v0.24.0', published: 1, total: 2 });
-    // Detection must survive copy-edits to the human-facing report text.
     const copyEdited = body.replace('did not complete', 'failed partway through');
     expect(parseFailureReportData(copyEdited)).toEqual({ label: 'v0.24.0', published: 1, total: 2 });
   });
@@ -147,6 +175,40 @@ describe('renderFailureReport', () => {
     expect(
       parseFailureReportData(`${FAILURE_MARKER}\n<!-- releasekit-publish-failure-data: {bad json} -->`),
     ).toBeNull();
+  });
+
+  it("should keep a failed command's multi-line error in one table row", () => {
+    const body = renderFailureReport({
+      versionOutput,
+      publishOutput: publishOutputFor([
+        npmResult({
+          packageName: '@scope/a',
+          version: '0.24.0',
+          success: false,
+          reason: 'Command failed: npm publish\nnpm error a | b\n',
+        }),
+      ]),
+      failedStage: 'npm-publish',
+      errorMessage: 'npm 403',
+      recovery: { mode: 'standing-pr', standingPrNumber: 42 },
+    });
+    expect(body).toContain('| ❌ failed | Command failed: npm publish npm error a \\| b |\n| `@scope/b` |');
+  });
+
+  it('should cut a long error short in the table and give it in full below', () => {
+    const reason = `Command failed: ${'x'.repeat(40_000)}`;
+    const body = renderFailureReport({
+      versionOutput,
+      publishOutput: publishOutputFor([
+        npmResult({ packageName: '@scope/a', version: '0.24.0', success: false, reason }),
+      ]),
+      failedStage: 'npm-publish',
+      errorMessage: reason,
+      recovery: { mode: 'standing-pr', standingPrNumber: 42 },
+    });
+    expect(body).toContain('x… |\n| `@scope/b` |');
+    expect(body).toContain(`\n${reason}\n`);
+    expect(body.length).toBeLessThan(65_536);
   });
 
   it('should render the per-package ledger with status icons and the published fraction', () => {
@@ -215,13 +277,11 @@ describe('renderFailureReport', () => {
       errorMessage: 'npm 403',
       recovery: { mode: 'standing-pr', standingPrNumber: 42, retryLabelAvailable: true },
     });
-    // The label instruction is listed before the dispatch fallback.
     const labelIdx = body.indexOf('release:retry');
     const dispatchIdx = body.indexOf('--pr 42');
     expect(labelIdx).toBeGreaterThanOrEqual(0);
     expect(dispatchIdx).toBeGreaterThanOrEqual(0);
     expect(labelIdx).toBeLessThan(dispatchIdx);
-    // Still mentions that the label is removed / re-appliable, and keeps the dispatch fallback.
     expect(body).toContain('re-apply');
     expect(body).toContain('#42');
   });
@@ -236,6 +296,145 @@ describe('renderFailureReport', () => {
     });
     expect(body).toContain('Re-run failed jobs');
     expect(body).not.toContain('--pr');
+  });
+
+  it('should tell a per-package direct failure to roll forward only after a push', () => {
+    const tagged = versionOutputFor([{ name: '@scope/a', version: '1.0.0' }]);
+    tagged.updates[0] = { ...tagged.updates[0], tag: '@scope/a@v1.0.0' };
+    const pushed = { ...publishOutput, git: { ...publishOutput.git, pushed: true } };
+    const body = renderFailureReport({
+      versionOutput: tagged,
+      publishOutput: pushed,
+      failedStage: 'npm-publish',
+      errorMessage: 'npm 403',
+      recovery: { mode: 'direct' },
+    });
+    expect(body).toContain('Roll forward');
+    expect(body).toContain("don't delete them");
+    expect(body).not.toContain('Re-run failed jobs');
+    expect(body).not.toContain('Retrying is safe');
+  });
+
+  it('should keep retry instructions when the branch push itself failed', () => {
+    const committed = { ...publishOutput, git: { ...publishOutput.git, committed: true, pushed: false } };
+    const body = renderFailureReport({
+      versionOutput: versionOutputFor([{ name: '@scope/a', version: '1.0.0' }]),
+      publishOutput: committed,
+      failedStage: 'git-push',
+      errorMessage: 'push rejected',
+      recovery: { mode: 'direct' },
+    });
+    expect(body).toContain('failed before the branch was pushed');
+    expect(body).toContain('Re-run failed jobs');
+    expect(body).not.toContain('Roll forward');
+  });
+
+  describe('when the branch push landed but a tag push failed', () => {
+    const syncRelease = versionOutputFor([{ name: '@scope/a', version: '1.2.0' }], {
+      strategy: 'sync',
+      tags: ['v1.2.0'],
+    });
+    const branchOnly = {
+      ...publishOutputFor([npmResult({ packageName: '@scope/a', version: '1.2.0' })]),
+      git: { committed: true, tags: ['v1.2.0'], pushed: false, branch: 'main', commitSha: 'abc1234' },
+    };
+
+    it.each(['direct', 'manual'] as const)('should recommend rolling forward, not a re-run (%s)', (mode) => {
+      const body = renderFailureReport({
+        versionOutput: syncRelease,
+        publishOutput: branchOnly,
+        failedStage: 'git-push',
+        errorMessage: 'GH013: Repository rule violations found for refs/tags/v1.2.0',
+        recovery: { mode },
+      });
+      expect(body).toContain('The release commit reached `main`, but a tag push failed');
+      expect(body).toContain('Roll forward with the next release. It bumps past this release');
+      expect(body).toContain("Don't re-run the release");
+      expect(body).not.toContain('Re-run failed jobs');
+      expect(body).not.toContain('Re-run the release workflow');
+      expect(body).not.toContain('Retrying is safe');
+    });
+
+    it('should print the commands to restore the missing tags on the release commit', () => {
+      const body = renderFailureReport({
+        versionOutput: syncRelease,
+        publishOutput: {
+          ...branchOnly,
+          git: { ...branchOnly.git, tags: ['v1.2.0', 'release/v1.2.0', 'v1.2.0'], remote: 'upstream' },
+        },
+        failedStage: 'git-push',
+        errorMessage: 'tag push rejected',
+        recovery: { mode: 'direct' },
+      });
+      expect(body).toContain(
+        [
+          'Run these, skipping the `git tag` line for any tag that already exists:',
+          '',
+          '```sh',
+          'git fetch upstream',
+          'git tag v1.2.0 abc1234',
+          'git tag release/v1.2.0 abc1234',
+          'git push upstream v1.2.0',
+          'git push upstream release/v1.2.0',
+          '```',
+        ].join('\n'),
+      );
+    });
+
+    it('should say why the tags need restoring before the next release', () => {
+      const body = renderFailureReport({
+        versionOutput: syncRelease,
+        publishOutput: branchOnly,
+        failedStage: 'git-push',
+        errorMessage: 'tag push rejected',
+        recovery: { mode: 'direct' },
+      });
+      expect(body).toContain(
+        'Restore the missing tags before the next release, so its changelog can link back to this one.',
+      );
+    });
+
+    it("should restore only the published package's tag when the first per-package tag push fails", () => {
+      const tagged = versionOutputFor([
+        { name: '@scope/a', version: '1.0.0' },
+        { name: '@scope/b', version: '1.0.0' },
+      ]);
+      tagged.updates = tagged.updates.map((u) => ({ ...u, tag: `${u.packageName}@v${u.newVersion}` }));
+      const body = renderFailureReport({
+        versionOutput: tagged,
+        publishOutput: {
+          ...publishOutputFor([npmResult({ packageName: '@scope/a', version: '1.0.0' })]),
+          git: {
+            committed: true,
+            tags: ['@scope/a@v1.0.0', '@scope/b@v1.0.0'],
+            pushed: false,
+            branch: 'main',
+            commitSha: 'abc1234',
+          },
+        },
+        failedStage: 'git-push',
+        errorMessage: 'tag push rejected',
+        recovery: { mode: 'direct' },
+      });
+      expect(body).toContain('Roll forward with the next release. It bumps past this release');
+      expect(body).toContain(['git tag @scope/a@v1.0.0 abc1234', 'git push origin @scope/a@v1.0.0'].join('\n'));
+      expect(body).not.toContain('@scope/b@v1.0.0');
+      expect(body).not.toContain('Re-run failed jobs');
+    });
+  });
+
+  it('should keep retry instructions when a per-package run pushed nothing', () => {
+    const tagged = versionOutputFor([{ name: '@scope/a', version: '1.0.0' }]);
+    tagged.updates[0] = { ...tagged.updates[0], tag: '@scope/a@v1.0.0' };
+    const body = renderFailureReport({
+      versionOutput: tagged,
+      publishOutput,
+      failedStage: 'npm-publish',
+      errorMessage: 'npm 403',
+      recovery: { mode: 'direct' },
+    });
+    expect(body).toContain('Re-run failed jobs');
+    expect(body).not.toContain('Roll forward');
   });
 });
 
@@ -271,7 +470,7 @@ describe('renderSupersedeWarning', () => {
     expect(text).toContain('v0.24.0 is partially published');
     expect(text).toContain('2/4 packages');
     expect(text).toContain('#42');
-    expect(text).toContain('supersedes it');
+    expect(text).toContain('only bumps it once it has new commits');
   });
 
   it('should reference the release:retry label as the primary reconcile path when available', () => {
@@ -283,7 +482,22 @@ describe('renderSupersedeWarning', () => {
       retryLabelAvailable: true,
     }).join('\n');
     expect(text).toContain('release:retry');
-    expect(text).toContain('supersedes it');
+    expect(text).toContain('only bumps it once it has new commits');
+  });
+
+  it('should offer a retry, not a partial-publish fraction, after a refusal that can clear', () => {
+    const text = renderSupersedeWarning({
+      previousLabel: 'v0.24.0',
+      published: 0,
+      total: 2,
+      refused: true,
+      retryable: true,
+      standingPrNumber: 42,
+      retryLabelAvailable: true,
+    }).join('\n');
+    expect(text).toContain('v0.24.0 was refused at publish** (nothing on the registry)');
+    expect(text).not.toContain('partially published');
+    expect(text).toContain('release:retry');
   });
 
   it('should fall back to the dispatch instruction when the label is not available', () => {

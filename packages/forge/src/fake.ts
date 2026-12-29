@@ -1,12 +1,16 @@
 import type {
   AssociatedPullRequest,
+  AuthoredBody,
   CommentAuthor,
   CommitStatus,
   CreateLabelResult,
   Forge,
+  ForgeComment,
   IssueChanges,
   IssueDetails,
   IssueRef,
+  IssueState,
+  LabelEvent,
   MergeMethod,
   NewIssue,
   NewLabel,
@@ -24,48 +28,60 @@ import type {
 } from './types.js';
 import { isBotComment } from './types.js';
 
+/** The default author of seeded comments and issues, and of the fake's own writes. */
+export const FAKE_BOT: CommentAuthor = { login: 'github-actions[bot]', type: 'Bot' };
+
 interface FakeComment {
   id: number;
+  nodeId: string;
   body: string;
-  /**
-   * The PR the comment lives on. `createComment` tags it; a seeded comment may set it to scope the
-   * comment to one PR. Left undefined, a seeded comment is "ambient" — visible from any PR's
-   * `findComment` (a convenience for the common single-PR test).
-   */
+  /** Left undefined, a seeded comment is visible from any PR's `findComment`. */
   prNumber?: number;
-  /** The comment's author. Left undefined, a seeded comment reads as bot-authored (the common case).
-   *  Seed `{ type: 'User' }` to simulate a human-authored forgery for author-binding tests. */
+  /** Left undefined, a seeded comment reads as written by {@link FAKE_BOT}. */
   user?: CommentAuthor;
+  /** As {@link AuthoredBody.editors}. */
+  editors: Array<CommentAuthor | undefined>;
 }
 
-/** Seed state for a {@link FakeForge}. Everything is optional; unseeded reads return empty/null. */
+function commentNodeId(id: number): string {
+  return `IC_${id}`;
+}
+
+/** Left undefined, a seeded issue is open. */
+type FakeIssue = Omit<IssueDetails, 'state'> & { state?: IssueState };
+
+/** `nodeId` defaults to `PR_<number>`. */
+export type FakeStandingPullRequest = Omit<StandingPullRequest, 'nodeId'> & { nodeId?: string };
+
 export interface FakeForgeSeed {
-  standingPR?: StandingPullRequest | null;
+  standingPR?: FakeStandingPullRequest | null;
   recentlyClosedPRs?: AssociatedPullRequest[];
   openPullRequests?: OpenPullRequest[];
   pullRequestsForCommit?: Record<string, AssociatedPullRequest[]>;
-  issues?: Record<number, IssueDetails>;
-  /** Open issues (not PRs) discoverable via `findOpenIssueByLabel`. */
+  issues?: Record<number, FakeIssue>;
   openIssues?: Array<{ number: number; url: string; labels: string[] }>;
   pullRequests?: Record<number, PullRequestDetails>;
-  comments?: FakeComment[];
+  /** A comment's `editor` seeds one edit by that account. */
+  comments?: Array<Omit<FakeComment, 'nodeId' | 'editors'> & { editor?: CommentAuthor }>;
   labelNames?: string[];
   releases?: ReleaseSummary[];
   releasesByTag?: Record<string, ReleaseRef>;
-  /** Per-username repo permission. Unseeded usernames resolve to 'none'. */
   actorPermissions?: Record<string, RepoPermission>;
-  /** Team memberships, keyed by `org/team-slug` → member logins. Unseeded teams have no members. */
+  /** Keyed by `org/team-slug`. */
   teamMemberships?: Record<string, string[]>;
+  /**
+   * Keyed by node ID. A PR's node (`PR_<number>`) defaults to its `pullRequests` body, opened by the bot and never
+   * edited.
+   */
+  authoredBodies?: Record<string, AuthoredBody>;
+  /** Unseeded, the standing PR's labels read as applied by the bot. */
+  labelEvents?: Record<number, LabelEvent[]>;
+  /** Who the fake's comment and issue writes are attributed to: the token's account. Defaults to {@link FAKE_BOT}. */
+  actor?: CommentAuthor;
 }
 
-/**
- * In-memory {@link Forge} for tests — the second adapter that justifies the seam. Reads return seeded
- * data; writes mutate in-memory state and are recorded on public arrays for assertions. Comment and
- * label operations behave realistically (marker upsert finds/updates a seeded comment; createLabel is
- * idempotent) so callers can be exercised end-to-end without an Octokit mock.
- */
 export class FakeForge implements Forge {
-  standingPR: StandingPullRequest | null;
+  standingPR: FakeStandingPullRequest | null;
   private readonly recentlyClosedPRs: AssociatedPullRequest[];
   private readonly openPullRequests: OpenPullRequest[];
   private readonly pullRequestsForCommit: Record<string, AssociatedPullRequest[]>;
@@ -78,6 +94,9 @@ export class FakeForge implements Forge {
   private readonly releasesByTag: Record<string, ReleaseRef>;
   private readonly actorPermissions: Record<string, RepoPermission>;
   private readonly teamMemberships: Record<string, string[]>;
+  private readonly authoredBodies: Record<string, AuthoredBody>;
+  private readonly labelEvents: Record<number, LabelEvent[]>;
+  private readonly actor: CommentAuthor;
 
   // Recorded writes, for assertions.
   readonly createdComments: Array<{ prNumber: number; body: string }> = [];
@@ -85,7 +104,7 @@ export class FakeForge implements Forge {
   readonly upsertedComments: Array<{ prNumber: number; marker: string; body: string }> = [];
   readonly createdPullRequests: NewPullRequest[] = [];
   readonly updatedPullRequests: Array<{ prNumber: number; changes: PullRequestChanges }> = [];
-  readonly mergedPullRequests: Array<{ prNumber: number; method: MergeMethod }> = [];
+  readonly mergedPullRequests: Array<{ prNumber: number; method: MergeMethod; sha?: string }> = [];
   readonly createdIssues: NewIssue[] = [];
   readonly updatedIssues: Array<{ issueNumber: number; changes: IssueChanges }> = [];
   readonly createdLabels: NewLabel[] = [];
@@ -95,7 +114,7 @@ export class FakeForge implements Forge {
   readonly updatedReleases: Array<{ releaseId: number; release: ReleaseChanges }> = [];
 
   private nextCommentId: number;
-  // Issues and PRs share one number space on GitHub — one counter backs both.
+  // Issues and PRs share one number space on GitHub.
   private nextNumber = 42;
   private nextReleaseId = 1;
 
@@ -104,28 +123,35 @@ export class FakeForge implements Forge {
     this.recentlyClosedPRs = seed.recentlyClosedPRs ?? [];
     this.openPullRequests = seed.openPullRequests ?? [];
     this.pullRequestsForCommit = seed.pullRequestsForCommit ?? {};
-    this.issues = seed.issues ?? {};
+    this.issues = Object.fromEntries(
+      Object.entries(seed.issues ?? {}).map(([n, issue]) => [n, { ...issue, state: issue.state ?? 'open' }]),
+    );
     this.openIssues = [...(seed.openIssues ?? [])];
-    // An issue seeded via the `issues` map (for getIssue) should also be discoverable by
-    // findOpenIssueByLabel, matching GitHub — auto-register the non-PR ones not already listed.
+    // Issues seeded for getIssue are also discoverable by listOpenIssuesByLabel, as on GitHub.
     for (const [num, details] of Object.entries(this.issues)) {
       const n = Number(num);
-      if (!details.isPullRequest && !this.openIssues.some((i) => i.number === n)) {
+      if (!details.isPullRequest && details.state === 'open' && !this.openIssues.some((i) => i.number === n)) {
         this.openIssues.push({ number: n, url: `https://github.com/fake/fake/issues/${n}`, labels: details.labels });
       }
     }
-    this.pullRequestDetails = seed.pullRequests ?? {};
-    this.comments = [...(seed.comments ?? [])];
+    this.pullRequestDetails = { ...seed.pullRequests };
+    this.comments = (seed.comments ?? []).map(({ editor, ...c }) => {
+      const user = c.user ?? FAKE_BOT;
+      return { ...c, nodeId: commentNodeId(c.id), user, editors: editor ? [editor, user] : [] };
+    });
     this.labelNames = [...(seed.labelNames ?? [])];
     this.releases = seed.releases ?? [];
     this.releasesByTag = seed.releasesByTag ?? {};
     this.actorPermissions = seed.actorPermissions ?? {};
     this.teamMemberships = seed.teamMemberships ?? {};
+    this.authoredBodies = seed.authoredBodies ?? {};
+    this.labelEvents = seed.labelEvents ?? {};
+    this.actor = seed.actor ?? FAKE_BOT;
     this.nextCommentId = Math.max(0, ...this.comments.map((c) => c.id)) + 1;
   }
 
   async isTeamMember(org: string, teamSlug: string, username: string): Promise<boolean> {
-    // GitHub resolves org/team slugs AND usernames case-insensitively — match the real adapter.
+    // GitHub resolves org/team slugs and usernames case-insensitively.
     const lcUser = username.toLowerCase();
     const lcKey = `${org}/${teamSlug}`.toLowerCase();
     const key = Object.keys(this.teamMemberships).find((k) => k.toLowerCase() === lcKey);
@@ -133,8 +159,6 @@ export class FakeForge implements Forge {
   }
 
   async getActorPermission(username: string): Promise<RepoPermission> {
-    // GitHub resolves usernames case-insensitively (Alice === alice); match the real adapter so the
-    // fake doesn't diverge. Unseeded → 'none'.
     const lc = username.toLowerCase();
     const key = Object.keys(this.actorPermissions).find((k) => k.toLowerCase() === lc);
     return (key !== undefined ? this.actorPermissions[key] : undefined) ?? 'none';
@@ -145,23 +169,40 @@ export class FakeForge implements Forge {
   }
 
   async findStandingPR(_branch: string): Promise<StandingPullRequest | null> {
-    return this.standingPR;
+    return this.standingPR && { nodeId: `PR_${this.standingPR.number}`, ...this.standingPR };
   }
 
   async listRecentlyClosedPullRequests(_branch: string, limit: number): Promise<AssociatedPullRequest[]> {
     return this.recentlyClosedPRs.slice(0, limit);
   }
 
-  async listOpenPullRequests(): Promise<OpenPullRequest[]> {
-    return [...this.openPullRequests];
+  async listOpenPullRequests(base: string, limit: number): Promise<OpenPullRequest[]> {
+    return this.openPullRequests.filter((pr) => pr.baseRef === base).slice(0, limit);
   }
 
   async getIssue(issueNumber: number): Promise<IssueDetails> {
-    return this.issues[issueNumber] ?? { body: '', title: '', labels: [], isPullRequest: true };
+    const issue = this.issues[issueNumber] ?? { body: '', title: '', labels: [], isPullRequest: true, state: 'open' };
+    return { author: FAKE_BOT, ...issue };
   }
 
   async getPullRequest(prNumber: number): Promise<PullRequestDetails> {
     return this.pullRequestDetails[prNumber] ?? { body: '', labels: [] };
+  }
+
+  async getAuthoredBody(nodeId: string): Promise<AuthoredBody> {
+    const seeded = this.authoredBodies[nodeId];
+    if (seeded) {
+      return seeded;
+    }
+    const comment = this.comments.find((c) => c.nodeId === nodeId);
+    if (comment) {
+      return { body: comment.body, author: comment.user, editor: comment.editors[0], editors: [...comment.editors] };
+    }
+    const prNumber = /^PR_(\d+)$/.exec(nodeId)?.[1];
+    if (prNumber === undefined) {
+      throw new Error(`No PR, issue or comment with node ID ${nodeId}`);
+    }
+    return { body: (await this.getPullRequest(Number(prNumber))).body, author: FAKE_BOT, editors: [] };
   }
 
   async createPullRequest(pr: NewPullRequest): Promise<PullRequestRef> {
@@ -172,10 +213,21 @@ export class FakeForge implements Forge {
 
   async updatePullRequest(prNumber: number, changes: PullRequestChanges): Promise<void> {
     this.updatedPullRequests.push({ prNumber, changes });
+    if (changes.body !== undefined) {
+      this.pullRequestDetails[prNumber] = {
+        ...(this.pullRequestDetails[prNumber] ?? { labels: [] }),
+        body: changes.body,
+      };
+    }
   }
 
-  async mergePullRequest(prNumber: number, method: MergeMethod): Promise<void> {
-    this.mergedPullRequests.push({ prNumber, method });
+  async mergePullRequest(prNumber: number, method: MergeMethod, sha?: string): Promise<void> {
+    const head = this.pullRequestDetails[prNumber]?.headSha;
+    if (sha && head && sha !== head) {
+      // GitHub's response when the PR's head isn't `sha`.
+      throw Object.assign(new Error('Head branch was modified. Review and try the merge again.'), { status: 409 });
+    }
+    this.mergedPullRequests.push({ prNumber, method, sha });
   }
 
   async createIssue(issue: NewIssue): Promise<IssueRef> {
@@ -184,8 +236,14 @@ export class FakeForge implements Forge {
     const url = `https://github.com/fake/fake/issues/${number}`;
     const labels = issue.labels ?? [];
     this.openIssues.push({ number, url, labels });
-    // Reflect the new issue in getIssue, so a draft round-trip (create → read back) works.
-    this.issues[number] = { body: issue.body, title: issue.title, labels, isPullRequest: false };
+    this.issues[number] = {
+      body: issue.body,
+      title: issue.title,
+      labels,
+      isPullRequest: false,
+      state: 'open',
+      author: this.actor,
+    };
     return { number, url };
   }
 
@@ -193,51 +251,62 @@ export class FakeForge implements Forge {
     this.updatedIssues.push({ issueNumber, changes });
     const existing = this.issues[issueNumber];
     if (existing) {
-      if (changes.body !== undefined) existing.body = changes.body;
-      if (changes.title !== undefined) existing.title = changes.title;
+      if (changes.body !== undefined) {
+        existing.body = changes.body;
+      }
+      if (changes.title !== undefined) {
+        existing.title = changes.title;
+      }
+      if (changes.state !== undefined) {
+        existing.state = changes.state;
+      }
     }
-    // Closing drops it from open-issue discovery.
     if (changes.state === 'closed') {
       this.openIssues = this.openIssues.filter((i) => i.number !== issueNumber);
     }
   }
 
-  async findOpenIssueByLabel(label: string): Promise<IssueRef | null> {
-    // GitHub returns newest-first; approximate "newest" with the highest number so multiple seeded
-    // matches resolve the way production would.
-    const matches = this.openIssues.filter((i) => i.labels.includes(label)).sort((a, b) => b.number - a.number);
-    return matches[0] ? { number: matches[0].number, url: matches[0].url } : null;
+  async listOpenIssuesByLabel(label: string): Promise<IssueRef[]> {
+    // GitHub returns newest-first; the highest number approximates newest.
+    return this.openIssues
+      .filter((i) => i.labels.includes(label))
+      .sort((a, b) => b.number - a.number)
+      .map(({ number, url }) => ({ number, url }));
   }
 
   async findComment(prNumber: number, marker: string): Promise<FakeComment | null> {
     const matches = this.comments.filter(
       (c) => c.body.startsWith(marker) && (c.prNumber === undefined || c.prNumber === prNumber),
     );
-    // Mirror the real adapter: prefer a bot-authored match, falling back to a human-authored one so
-    // the caller can still see (and reject) it when it's the only marker comment present.
+    // Mirrors GitHubForge.findComment.
     return matches.find((c) => isBotComment(c)) ?? matches[0] ?? null;
   }
 
-  async createComment(prNumber: number, body: string): Promise<void> {
+  async createComment(prNumber: number, body: string): Promise<ForgeComment> {
     this.createdComments.push({ prNumber, body });
-    this.comments.push({ id: this.nextCommentId++, body, prNumber });
+    const id = this.nextCommentId++;
+    const comment = { id, nodeId: commentNodeId(id), body, prNumber, user: this.actor, editors: [] };
+    this.comments.push(comment);
+    return { id, nodeId: comment.nodeId, body, user: comment.user };
   }
 
-  async updateComment(commentId: number, body: string): Promise<void> {
+  async updateComment(commentId: number, body: string): Promise<ForgeComment> {
     this.updatedComments.push({ commentId, body });
     const comment = this.comments.find((c) => c.id === commentId);
-    if (comment) comment.body = body;
+    if (comment) {
+      comment.body = body;
+      comment.editors = [this.actor, ...(comment.editors.length > 0 ? comment.editors : [comment.user])];
+    }
+    // An edit keeps the comment's original author.
+    return { id: commentId, nodeId: commentNodeId(commentId), body, user: comment?.user };
   }
 
-  async upsertMarkerComment(prNumber: number, marker: string, body: string): Promise<void> {
+  async upsertMarkerComment(prNumber: number, marker: string, body: string): Promise<ForgeComment> {
     this.upsertedComments.push({ prNumber, marker, body });
     const existing = await this.findComment(prNumber, marker);
-    // Only adopt a bot-authored comment; a human-authored marker is left alone.
-    if (existing && isBotComment(existing)) {
-      await this.updateComment(existing.id, body);
-    } else {
-      await this.createComment(prNumber, body);
-    }
+    return existing && isBotComment(existing)
+      ? this.updateComment(existing.id, body)
+      : this.createComment(prNumber, body);
   }
 
   async listLabelNames(): Promise<string[]> {
@@ -246,13 +315,24 @@ export class FakeForge implements Forge {
 
   async createLabel(label: NewLabel): Promise<CreateLabelResult> {
     this.createdLabels.push(label);
-    if (this.labelNames.includes(label.name)) return 'exists';
+    if (this.labelNames.includes(label.name)) {
+      return 'exists';
+    }
     this.labelNames.push(label.name);
     return 'created';
   }
 
   async setLabels(issueNumber: number, labels: string[]): Promise<void> {
     this.setLabelsCalls.push({ issueNumber, labels });
+  }
+
+  async listLabelEvents(issueNumber: number): Promise<LabelEvent[]> {
+    const seeded = this.labelEvents[issueNumber];
+    if (seeded) {
+      return seeded;
+    }
+    const labels = this.standingPR?.number === issueNumber ? this.standingPR.labels : [];
+    return labels.map((label) => ({ action: 'labeled', label, actor: FAKE_BOT }));
   }
 
   async setCommitStatus(status: CommitStatus): Promise<void> {
@@ -279,7 +359,6 @@ export class FakeForge implements Forge {
   }
 }
 
-/** Convenience factory mirroring {@link createGitHubForge}. */
 export function createFakeForge(seed: FakeForgeSeed = {}): FakeForge {
   return new FakeForge(seed);
 }

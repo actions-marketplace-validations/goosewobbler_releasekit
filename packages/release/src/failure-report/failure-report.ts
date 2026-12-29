@@ -1,49 +1,42 @@
-import { markerData, type VersionOutput } from '@releasekit/core';
-import type { PublishOutput } from '@releasekit/publish';
+import { escapeChangelogMentions, escapeCommentOpeners, markerData, type VersionOutput } from '@releasekit/core';
+import type { PublishOutput, PublishResult } from '@releasekit/publish';
 import { ATTRIBUTION_FOOTER } from '../attribution.js';
+import type { PublishPhase } from '../publish-authorization.js';
 import { publishableUpdates, syncVersionDisplay } from '../version-display.js';
 
-/**
- * Distinct comment marker for the partial-publish failure report. Kept separate from the
- * preview (`<!-- releasekit-preview -->`) and gate-notify markers so the report manages its
- * own idempotent comment on the release-driving PR.
- */
 export const FAILURE_MARKER = '<!-- releasekit-publish-failure -->';
 
-/**
- * Machine-readable resolution status, encoded as an HTML comment immediately after the marker
- * so a later run (or the next standing-PR / preview) can detect whether the failure is still
- * outstanding without re-deriving it from a ledger. `unresolved` while a partial publish has
- * not been retried or superseded; `resolved` once a retry succeeds or a later release supersedes.
- */
+/** Lets a later run detect an outstanding failure without re-deriving it from a ledger. */
 export type FailureReportStatus = 'unresolved' | 'resolved';
 const STATUS_PREFIX = '<!-- releasekit-publish-failure-status:';
 
-/**
- * Machine-readable headline data (release label + published/total fraction), encoded as its own
- * HTML comment so the supersede warning can be rebuilt without parsing the human-facing report
- * copy — prose edits to the report must not silently break detection.
- */
+/** Its own marker so the supersede warning is rebuilt without parsing the report's prose. */
 const DATA_PREFIX = '<!-- releasekit-publish-failure-data:';
 
 export interface FailureReportData {
-  /** Release label of the partially-published release, e.g. `v0.24.0`. */
   label: string;
   published: number;
   total: number;
+  /** The publish refused the manifest before any tag or registry write. */
+  refused?: boolean;
+  /** A refusal whose cause can clear on its own, so a retry can succeed. */
+  retryable?: boolean;
+  /** Where the release was refused; unset for the merged standing PR's publish. */
+  phase?: Exclude<PublishPhase, 'post-merge'>;
 }
 
-/** Resolution status carried behind its own marker. */
+const REFUSAL_PHASES: ReadonlySet<string> = new Set(['pre-merge', 'draft', 'direct']);
+
 const STATUS_FIELD = markerData<FailureReportStatus>({
   open: STATUS_PREFIX,
   serialize: (status) => status,
   deserialize: (payload) => (payload === 'resolved' || payload === 'unresolved' ? payload : null),
 });
 
-/** Headline data (label + published/total) carried as JSON behind its own marker. */
 const DATA_FIELD = markerData<FailureReportData>({
   open: DATA_PREFIX,
-  serialize: (data) => JSON.stringify(data),
+  // `>` only occurs inside JSON strings, and escaping it keeps a forged label's `-->` from closing the marker.
+  serialize: (data) => JSON.stringify(data).replaceAll('>', '\\u003e'),
   deserialize: (payload) => {
     try {
       const parsed = JSON.parse(payload) as Partial<FailureReportData>;
@@ -54,26 +47,32 @@ const DATA_FIELD = markerData<FailureReportData>({
       ) {
         return null;
       }
-      return { label: parsed.label, published: parsed.published, total: parsed.total };
+      const data: FailureReportData = { label: parsed.label, published: parsed.published, total: parsed.total };
+      if (parsed.refused === true) {
+        data.refused = true;
+      }
+      if (parsed.retryable === true) {
+        data.retryable = true;
+      }
+      if (typeof parsed.phase === 'string' && REFUSAL_PHASES.has(parsed.phase)) {
+        data.phase = parsed.phase;
+      }
+      return data;
     } catch {
       return null;
     }
   },
 });
 
-/** Release mode the failed publish ran in — drives the recovery instructions. */
 export type FailureReportMode = 'standing-pr' | 'direct' | 'manual';
 
-/** Per-package outcome in the publish ledger. */
 export type LedgerStatus = 'published' | 'skipped' | 'failed' | 'not-attempted';
 
 export interface LedgerEntry {
   packageName: string;
   version: string;
   status: LedgerStatus;
-  /** Registry the result came from (npm/cargo), when known. */
-  registry?: 'npm' | 'cargo';
-  /** Human-readable detail — the skip reason or failure reason. */
+  registry?: PublishResult['registry'];
   detail?: string;
 }
 
@@ -91,21 +90,11 @@ const STATUS_LABEL: Record<LedgerStatus, string> = {
   'not-attempted': 'not attempted',
 };
 
-/**
- * Derive the per-package ledger from the version input and the partial publish output.
- *
- * The publish ledger (`PublishOutput.npm` / `.cargo`) only carries entries for packages the
- * pipeline reached before failing. "Not attempted" packages are derived by diffing the input
- * updates against the packages that appear in the ledger — a package the pipeline never got to
- * simply has no result entry.
- */
+/** The publish output only has entries for packages the pipeline reached; any other update is `not-attempted`. */
 export function buildLedger(versionOutput: VersionOutput, publishOutput: PublishOutput | undefined): LedgerEntry[] {
   const updates = publishableUpdates(versionOutput);
-  const results = [...(publishOutput?.npm ?? []), ...(publishOutput?.cargo ?? [])];
+  const results = [...(publishOutput?.npm ?? []), ...(publishOutput?.cargo ?? []), ...(publishOutput?.pub ?? [])];
 
-  // Index results by package name. A package may appear once (single registry) — when it appears
-  // on multiple registries, prefer a failed/published entry over a skipped one so the headline
-  // status reflects the most significant outcome.
   const byPackage = new Map<string, LedgerEntry>();
   for (const r of results) {
     let status: LedgerStatus;
@@ -120,24 +109,26 @@ export function buildLedger(versionOutput: VersionOutput, publishOutput: Publish
       status = 'published';
     }
 
-    const existing = byPackage.get(r.packageName);
+    const existing = byPackage.get(r.updatePackageName);
     const entry: LedgerEntry = {
-      packageName: r.packageName,
+      packageName: r.updatePackageName,
       version: r.version,
       status,
       registry: r.registry,
       detail,
     };
-    // Significance order: failed > published > skipped. Keep the more significant outcome.
+    // A package on several registries keeps its most significant outcome.
     const significance: Record<LedgerStatus, number> = { failed: 3, published: 2, skipped: 1, 'not-attempted': 0 };
     if (!existing || significance[status] > significance[existing.status]) {
-      byPackage.set(r.packageName, entry);
+      byPackage.set(r.updatePackageName, entry);
     }
   }
 
   return updates.map((u) => {
     const entry = byPackage.get(u.packageName);
-    if (entry) return entry;
+    if (entry) {
+      return entry;
+    }
     return {
       packageName: u.packageName,
       version: u.newVersion,
@@ -146,16 +137,11 @@ export function buildLedger(versionOutput: VersionOutput, publishOutput: Publish
   });
 }
 
-/** A short "2/4 packages on npm" style fraction for the headline and supersede warning. */
 function publishedFraction(ledger: LedgerEntry[]): { published: number; total: number } {
   const published = ledger.filter((e) => e.status === 'published').length;
   return { published, total: ledger.length };
 }
 
-/**
- * Best-effort release label (e.g. `v0.24.0`) for the headline. Sync releases share a single
- * version; async/single fall back to a representative version.
- */
 function releaseLabel(versionOutput: VersionOutput): string {
   if (versionOutput.strategy === 'sync') {
     const display = syncVersionDisplay(versionOutput);
@@ -167,66 +153,176 @@ function releaseLabel(versionOutput: VersionOutput): string {
 
 export interface RecoveryContext {
   mode: FailureReportMode;
-  /** Standing PR number (standing-pr mode) used to phrase the dispatch/retry instruction. */
   standingPrNumber?: number;
-  /**
-   * Whether the `release:retry` label flow is wired. When set, the label is the
-   * primary standing-pr recovery path; dispatch is offered as the manual fallback. Defaults off
-   * for callers that have not opted in (e.g. tests asserting the pre-retry-label copy).
-   */
   retryLabelAvailable?: boolean;
+  /** A release tag is already on the remote at another commit, so a retry fails the same way. */
+  alreadyReleased?: boolean;
 }
 
-function renderRecovery(ctx: RecoveryContext): string[] {
-  const lines: string[] = ['### How to recover', ''];
-  if (ctx.mode === 'standing-pr') {
-    const prRef = ctx.standingPrNumber ? `#${ctx.standingPrNumber}` : 'the merged standing PR';
-    lines.push(
-      `Re-run the publish for ${prRef}. Versions are already on \`main\`; retrying re-publishes only the packages that did not land.`,
-      '',
-    );
-    if (ctx.retryLabelAvailable) {
-      // The label is the primary recovery path — it dispatches the manifest-driven publish for
-      // this PR and removes itself, so it can be re-applied for another retry.
-      lines.push(
-        `- **Add the \`release:retry\` label** to ${prRef} to retry the publish automatically. The label is removed after each retry, so re-apply it to retry again.`,
-        `- Or **dispatch the release workflow** targeting the merged standing PR (\`--pr ${ctx.standingPrNumber ?? '<number>'}\`).`,
-      );
-    } else {
-      lines.push(
-        `- **Dispatch the release workflow** targeting the merged standing PR (\`--pr ${ctx.standingPrNumber ?? '<number>'}\`).`,
-      );
+const SAFE_RETRY_NOTE =
+  '> **Retrying is safe.** Versions already on the registry are skipped. Do not delete a tag for a version that was published.';
+
+function pushesPerPackage(versionOutput: VersionOutput): boolean {
+  return versionOutput.updates.some((update) => !!update.tag);
+}
+
+function branchPushedWithoutTags(publishOutput: PublishOutput | undefined): string | undefined {
+  return publishOutput?.git.pushed === true ? undefined : publishOutput?.git.branch;
+}
+
+function partialFailureState(
+  mode: FailureReportMode,
+  publishOutput: PublishOutput | undefined,
+  failedStage: string,
+): string {
+  const pushed = publishOutput?.git.pushed === true;
+  if (mode === 'standing-pr') {
+    if (pushed) {
+      return 'Versions are on `main` from the merge. This run pushed before it failed, so some tags may already be on the remote. GitHub releases are created only after every package succeeds.';
     }
-  } else if (ctx.mode === 'direct') {
+    return 'Versions are on `main` from the merge. This run did not confirm a push.';
+  }
+  if (pushed) {
+    return 'A push succeeded before the failure, so the release commit or some tags may already be on the remote.';
+  }
+  const branch = branchPushedWithoutTags(publishOutput);
+  if (branch) {
+    return `The release commit reached \`${branch}\`, but a tag push failed, so tags are missing and no GitHub Release was created.`;
+  }
+  if (failedStage === 'git-push' && publishOutput?.git.committed) {
+    return 'The push stage failed before the branch was pushed, so the release commit and tags are not on the remote.';
+  }
+  return 'This run did not confirm a push, so the version commit and tags may exist only in the failed run. Packages that reached the registry stay published.';
+}
+
+/** Per-package mode pushes a tag only once its package publishes, so unpublished packages have none to restore. */
+function tagsToRestore(versionOutput: VersionOutput, publishOutput: PublishOutput): string[] {
+  if (!pushesPerPackage(versionOutput)) {
+    return [...new Set(publishOutput.git.tags)];
+  }
+  const reached = new Set(
+    buildLedger(versionOutput, publishOutput)
+      .filter((entry) => entry.status === 'published' || entry.status === 'skipped')
+      .map((entry) => entry.packageName),
+  );
+  const packageTags = versionOutput.updates.flatMap((update) =>
+    update.tag && reached.has(update.packageName) ? [update.tag] : [],
+  );
+  return [...new Set(packageTags)];
+}
+
+function renderRollForward(versionOutput: VersionOutput, publishOutput: PublishOutput): string[] {
+  const lines = [
+    "Roll forward with the next release. It bumps past this release, which gets no GitHub Release. Don't re-run the release: a re-run creates a second release commit that can't be pushed over the one already on the remote, so it fails every time.",
+    '',
+    'Restore the missing tags before the next release, so its changelog can link back to this one.',
+  ];
+  const tags = tagsToRestore(versionOutput, publishOutput);
+  const sha = publishOutput.git.commitSha;
+  const remote = publishOutput.git.remote ?? 'origin';
+  if (sha && tags.length > 0) {
     lines.push(
-      'Use GitHub’s **"Re-run failed jobs"** on the failed workflow run. Versions are already on `main`; the re-run re-publishes only the packages that did not land.',
-    );
-  } else {
-    lines.push(
-      'Re-run the release workflow (manual dispatch). Versions are already on `main`; the re-run re-publishes only the packages that did not land.',
+      '',
+      'Run these, skipping the `git tag` line for any tag that already exists:',
+      '',
+      '```sh',
+      `git fetch ${remote}`,
+      ...tags.map((tag) => `git tag ${tag} ${sha}`),
+      ...tags.map((tag) => `git push ${remote} ${tag}`),
+      '```',
     );
   }
   return lines;
 }
 
-const SAFE_RETRY_NOTE =
-  '> **Retrying is safe.** The publish path skips versions that are already on the registry, and tags / GitHub releases are only created after the publish succeeds — so a partial failure never leaves a half-created release to clean up.';
+function standingPrRetry(ctx: RecoveryContext): string[] {
+  const prRef = ctx.standingPrNumber ? `#${ctx.standingPrNumber}` : 'the merged standing PR';
+  const dispatch = `targeting the merged standing PR (\`--pr ${ctx.standingPrNumber ?? '<number>'}\`).`;
+  const lines = [
+    `Re-run the publish for ${prRef}. Versions are already on \`main\`; retrying re-publishes only the packages that did not land.`,
+    '',
+  ];
+  if (ctx.retryLabelAvailable) {
+    lines.push(
+      `- **Add the \`release:retry\` label** to ${prRef} to retry the publish automatically. The label is removed after each retry, so re-apply it to retry again.`,
+      `- Or **dispatch the release workflow** ${dispatch}`,
+    );
+  } else {
+    lines.push(`- **Dispatch the release workflow** ${dispatch}`);
+  }
+  return lines;
+}
+
+const MAX_DETAIL_LENGTH = 300;
+
+/**
+ * A command's error spans lines and can hold a `|`, either of which would break the table row. It's cut short because
+ * the report repeats it in full, and twice over could pass GitHub's comment size limit.
+ */
+function tableCell(text: string): string {
+  const line = text.trim().replace(/\s+/g, ' ');
+  const shown = line.length > MAX_DETAIL_LENGTH ? `${line.slice(0, MAX_DETAIL_LENGTH)}…` : line;
+  return untrusted(shown.replaceAll('|', '\\|'));
+}
+
+function renderLedger(ledger: LedgerEntry[]): string[] {
+  return [
+    '### Package ledger',
+    '',
+    '| Package | Version | Status | Detail |',
+    '|---------|---------|--------|--------|',
+    ...ledger.map(
+      (e) =>
+        `| \`${e.packageName}\` | ${e.version} | ${STATUS_ICON[e.status]} ${STATUS_LABEL[e.status]} | ${tableCell(e.detail ?? '')} |`,
+    ),
+  ];
+}
+
+function renderRecovery(
+  ctx: RecoveryContext,
+  versionOutput: VersionOutput,
+  publishOutput: PublishOutput | undefined,
+): string[] {
+  const lines: string[] = ['### How to recover', ''];
+  if (ctx.alreadyReleased) {
+    lines.push(
+      "Retrying won't help: the remote already has this release's tag at another commit, so that version was released before, and a retry fails the same way.",
+      '',
+      "Raise the version in `releasekit.versions.json` to at least the last released one (`git ls-remote --tags origin` lists the release tags), then release again. Don't delete or move the tags.",
+    );
+    return lines;
+  }
+  const pushed = publishOutput?.git.pushed === true;
+  const perPackage = pushesPerPackage(versionOutput) && pushed;
+  if (ctx.mode === 'standing-pr') {
+    lines.push(...standingPrRetry(ctx));
+  } else if (perPackage) {
+    lines.push(
+      "Roll forward: the release commit and the tags of packages that published are already on the remote, so don't delete them. The next release bumps a package only once it has new commits, so a package that didn't publish needs a commit in its path before a release publishes it. Until then, packages that depend on it may not install.",
+    );
+    return lines;
+  } else if (publishOutput && branchPushedWithoutTags(publishOutput)) {
+    lines.push(...renderRollForward(versionOutput, publishOutput));
+    return lines;
+  } else if (ctx.mode === 'direct') {
+    lines.push(
+      'Use GitHub’s **"Re-run failed jobs"** on the failed workflow run. The re-run skips versions already on the registry.',
+    );
+  } else {
+    lines.push('Re-run the release workflow (manual dispatch). The re-run skips versions already on the registry.');
+  }
+  lines.push('', SAFE_RETRY_NOTE);
+  return lines;
+}
 
 export interface FailureReportInput {
   versionOutput: VersionOutput;
   publishOutput: PublishOutput | undefined;
-  /** Stage that failed (e.g. `npm-publish`, `verify`). */
   failedStage: string;
-  /** Error message from the pipeline failure. */
   errorMessage: string;
   recovery: RecoveryContext;
 }
 
-/**
- * Render the partial-publish failure report comment body (marker-keyed, idempotent).
- * The status line encodes `unresolved` so the next standing PR / preview can detect the
- * outstanding failure and surface the supersede warning.
- */
 export function renderFailureReport(input: FailureReportInput): string {
   const { versionOutput, publishOutput, failedStage, errorMessage, recovery } = input;
   const ledger = buildLedger(versionOutput, publishOutput);
@@ -236,25 +332,14 @@ export function renderFailureReport(input: FailureReportInput): string {
   const lines: string[] = [
     FAILURE_MARKER,
     STATUS_FIELD.encode('unresolved'),
-    DATA_FIELD.encode({ label, published, total }),
+    // A collision published nothing and a retry fails the same way, so the next standing PR treats it as a refusal.
+    DATA_FIELD.encode({ label, published, total, ...(recovery.alreadyReleased ? { refused: true } : {}) }),
     '',
     `## ❌ Release of ${label} did not complete`,
     '',
-    `**${published}/${total} package(s) published.** Versions are already committed on \`main\` (roll-forward model) and no tags or GitHub releases were created. The release is not finished.`,
+    `**${published}/${total} package(s) published.** ${partialFailureState(recovery.mode, publishOutput, failedStage)} The release is not finished.`,
     '',
-    '### Package ledger',
-    '',
-    '| Package | Version | Status | Detail |',
-    '|---------|---------|--------|--------|',
-  ];
-
-  for (const e of ledger) {
-    const status = `${STATUS_ICON[e.status]} ${STATUS_LABEL[e.status]}`;
-    const detail = e.detail ?? '';
-    lines.push(`| \`${e.packageName}\` | ${e.version} | ${status} | ${detail} |`);
-  }
-
-  lines.push(
+    ...renderLedger(ledger),
     '',
     '### What failed',
     '',
@@ -264,9 +349,124 @@ export function renderFailureReport(input: FailureReportInput): string {
     errorMessage,
     '```',
     '',
-    ...renderRecovery(recovery),
+    ...renderRecovery(recovery, versionOutput, publishOutput),
     '',
-    SAFE_RETRY_NOTE,
+    '---',
+    ATTRIBUTION_FOOTER,
+  ];
+
+  return lines.join('\n');
+}
+
+export interface RefusalReportInput {
+  phase: PublishPhase;
+  /** A PR, or the draft's issue. */
+  prNumber: number;
+  /** Absent when the manifest couldn't be read or trusted. */
+  versionOutput?: VersionOutput;
+  reason: string;
+  /** The cause can clear on its own, such as an unreachable API, so a retry can succeed. */
+  retryable: boolean;
+  retryLabelAvailable?: boolean;
+}
+
+function untrusted(text: string): string {
+  return escapeChangelogMentions(escapeCommentOpeners(text));
+}
+
+function refusedState(phase: PublishPhase, prNumber: number, manifestRead: boolean): string {
+  switch (phase) {
+    case 'pre-merge':
+      return manifestRead
+        ? 'The merge was refused, so nothing was merged, tagged or published.'
+        : `**Nothing was merged.** The release manifest on #${prNumber} could not be read or trusted, so the merge was refused.`;
+    case 'draft':
+      return manifestRead
+        ? 'The publish refused the reviewed draft before creating any commit or tag or publishing anything.'
+        : `**Nothing was published.** The release-draft manifest on #${prNumber} could not be read or trusted, so the publish stopped before creating any commit or tag or publishing anything.`;
+    case 'direct':
+      return `**Nothing was released.** The release from #${prNumber} stopped before versioning anything, so it created no commit or tag and published nothing.`;
+    case 'post-merge':
+      return manifestRead
+        ? 'The publish refused the release manifest before creating any tag or publishing anything. The merge put the version bumps on `main`.'
+        : `**Nothing was published.** The publish stopped before it could trust the release manifest on #${prNumber}, so it created no tag and published nothing.`;
+  }
+}
+
+function refusalRecovery(input: RefusalReportInput): string[] {
+  const { phase, prNumber, retryable } = input;
+  switch (phase) {
+    case 'pre-merge':
+      return [
+        "Run `releasekit standing-pr update` to regenerate the release manifest, then merge again. Don't merge this PR another way: its publish would refuse the same manifest.",
+      ];
+    case 'draft':
+      return [
+        'Run `releasekit release --draft` to refresh the draft, then dispatch `--from-draft` for the draft issue it reports, with the same flags.',
+      ];
+    case 'direct':
+      return retryable
+        ? ['Use GitHub’s **"Re-run failed jobs"** on the failed workflow run once the cause clears.']
+        : [
+            'No release commit was made, so the next release includes these changes. To release them now, have an actor with the required permission dispatch the release workflow, or set `ci.standingPr.authorization.enforceMergeAuthor: false`.',
+          ];
+    case 'post-merge':
+      return retryable
+        ? [
+            ...standingPrRetry({
+              mode: 'standing-pr',
+              standingPrNumber: prNumber,
+              retryLabelAvailable: input.retryLabelAvailable,
+            }),
+            '',
+            SAFE_RETRY_NOTE,
+          ]
+        : [
+            "Retrying won't help: a retry reads the same manifest and merged commit, so it is refused again.",
+            '',
+            "Restore `releasekit.versions.json` and the changelogs to their state before this release, in a commit of its own, with the manifest of any package this was the first release of. The next standing PR then computes these versions again. Don't delete tags or revert the rest of the release commit.",
+          ];
+  }
+}
+
+export function renderRefusalReport(input: RefusalReportInput): string {
+  const { phase, prNumber, versionOutput, reason, retryable } = input;
+  const ledger = versionOutput ? buildLedger(versionOutput, undefined) : [];
+  const label = versionOutput ? releaseLabel(versionOutput) : '';
+  const data: FailureReportData = { label, published: 0, total: ledger.length, refused: true };
+  if (retryable) {
+    data.retryable = true;
+  }
+  if (phase !== 'post-merge') {
+    data.phase = phase;
+  }
+
+  const lines: string[] = [FAILURE_MARKER, STATUS_FIELD.encode('unresolved'), DATA_FIELD.encode(data), ''];
+  // The manifest was refused, so its names and versions may be forged.
+  if (versionOutput) {
+    lines.push(
+      `## ❌ Release of ${untrusted(label)} was refused`,
+      '',
+      `**0/${ledger.length} package(s) published.** ${refusedState(phase, prNumber, true)}`,
+      '',
+      ...renderLedger(ledger).map(untrusted),
+    );
+  } else {
+    lines.push(`## ❌ Release from #${prNumber} was refused`, '', refusedState(phase, prNumber, false));
+  }
+  // A fence longer than any backtick run in the reason, which quotes the manifest's tags and names.
+  const fence = '`'.repeat(Math.max(2, ...(reason.match(/`+/g) ?? []).map((run) => run.length)) + 1);
+  lines.push(
+    '',
+    '### Why it was refused',
+    '',
+    fence,
+    escapeCommentOpeners(reason),
+    fence,
+    '',
+    '### How to recover',
+    '',
+    ...refusalRecovery(input),
     '',
     '---',
     ATTRIBUTION_FOOTER,
@@ -275,11 +475,6 @@ export function renderFailureReport(input: FailureReportInput): string {
   return lines.join('\n');
 }
 
-/**
- * Render the resolved variant of the report — produced when a later publish for the same
- * release succeeds (retry or supersede). Keeps the marker so it updates the same comment, and
- * encodes `resolved` so the supersede warning clears.
- */
 export function renderResolvedReport(versionOutput: VersionOutput): string {
   const label = releaseLabel(versionOutput);
   return [
@@ -295,50 +490,50 @@ export function renderResolvedReport(versionOutput: VersionOutput): string {
   ].join('\n');
 }
 
-/**
- * Read the encoded resolution status from a failure-report comment body. Returns null when the
- * body is not a failure report (no marker). Bodies written before the status line existed are
- * treated as `unresolved` (the conservative default — surface the warning rather than hide it).
- */
+/** A report predating the status line reads as `unresolved`: surface the warning rather than hide it. */
 export function parseFailureReportStatus(body: string): FailureReportStatus | null {
-  if (!body.startsWith(FAILURE_MARKER)) return null;
+  if (!body.startsWith(FAILURE_MARKER)) {
+    return null;
+  }
   return STATUS_FIELD.decode(body) ?? 'unresolved';
 }
 
-/**
- * Read the encoded headline data from a failure-report comment body. Returns null when the body
- * is not a failure report or the data comment is missing/malformed.
- */
 export function parseFailureReportData(body: string): FailureReportData | null {
-  if (!body.startsWith(FAILURE_MARKER)) return null;
+  if (!body.startsWith(FAILURE_MARKER)) {
+    return null;
+  }
   return DATA_FIELD.decode(body);
 }
 
 export interface SupersedeWarningInput {
-  /** Release label of the partially-published prior release, e.g. `v0.24.0`. */
   previousLabel: string;
   published: number;
   total: number;
-  /** Standing PR number carrying the failure report (the retry surface). */
+  refused?: boolean;
+  retryable?: boolean;
   standingPrNumber?: number;
-  /** Whether the `release:retry` label flow is wired — makes it the primary hint. */
   retryLabelAvailable?: boolean;
 }
 
-/**
- * Render the warning block shown on the NEXT standing PR (and the release preview) while a
- * prior release remains partially published. Gives the maintainer the honest retry-vs-supersede
- * choice described in the issue.
- */
 export function renderSupersedeWarning(input: SupersedeWarningInput): string[] {
-  const { previousLabel, published, total, standingPrNumber, retryLabelAvailable } = input;
+  const { previousLabel, published, total, refused, retryable, standingPrNumber, retryLabelAvailable } = input;
   const prRef = standingPrNumber ? `the merged standing PR (#${standingPrNumber})` : 'the merged standing PR';
+  if (refused && !retryable) {
+    const release = previousLabel ? `release ${untrusted(previousLabel)}` : 'the previous release';
+    return [
+      `> ⚠️ **The publish of ${release} from ${prRef} was refused**, so nothing was tagged or published. Retrying won't help: if you haven't already, restore \`releasekit.versions.json\` and the changelogs to their state before that release, with the manifest of any package it was the first release of, in a commit of its own, and the next release computes those versions again. Don't revert the rest of its release commit.`,
+      '',
+    ];
+  }
   const retryHint = retryLabelAvailable
     ? `Retry it via \`release:retry\` on ${prRef}`
     : `Retry it by dispatching the release workflow against ${prRef}`;
+  const state = refused
+    ? 'was refused at publish** (nothing on the registry)'
+    : `is partially published** (${published}/${total} packages on the registry)`;
   return [
-    `> ⚠️ **Previous release ${previousLabel} is partially published** (${published}/${total} packages on the registry; no tags/GitHub release created).`,
-    `> ${retryHint}, **or** merging this PR supersedes it — the next release re-publishes everything at the new version.`,
+    `> ⚠️ **Previous release ${untrusted(previousLabel)} ${state}.`,
+    `> ${retryHint} to publish its versions. Until then, a package that didn't publish stays unpublished, and a later release only bumps it once it has new commits, so packages that depend on it may not install. Do not delete tags for versions that were published.`,
     '',
   ];
 }

@@ -3,6 +3,8 @@ import {
   escapeChangelogMentions,
   neutralizeDescriptionRefs,
   parseGitHubOwnerRepo,
+  removeDescriptionRefs,
+  renderChangelogEntryLine,
   renderIssueRefs,
 } from '../../src/changelogRefs.js';
 
@@ -17,6 +19,17 @@ describe('parseGitHubOwnerRepo', () => {
 
   it('should parse an SCP-style SSH URL', () => {
     expect(parseGitHubOwnerRepo('git@github.com:owner/repo.git')).toEqual({ owner: 'owner', repo: 'repo' });
+  });
+
+  it('should parse an SCP-style SSH URL without .git', () => {
+    expect(parseGitHubOwnerRepo('git@github.com:owner/repo')).toEqual({ owner: 'owner', repo: 'repo' });
+  });
+
+  it('should strip only a trailing .git', () => {
+    expect(parseGitHubOwnerRepo('https://github.com/owner/owner.github.io')).toEqual({
+      owner: 'owner',
+      repo: 'owner.github.io',
+    });
   });
 
   it('should return null for a non-GitHub host', () => {
@@ -102,7 +115,6 @@ describe('renderIssueRefs', () => {
   });
 
   it('should still render a prNumber that is absent from issueIds (never silently dropped)', () => {
-    // Defensive: the invariant is prNumber ∈ issueIds, but if a caller omits it the PR must not vanish.
     expect(renderIssueRefs([], 'escape', repo, '#503')).toBe('(\\#503)');
     expect(renderIssueRefs(['#500'], 'escape', repo, '#503')).toBe('(\\#503, \\#500)');
   });
@@ -145,7 +157,6 @@ describe('escapeChangelogMentions', () => {
 
   it('should handle adversarial backtick input in linear time (no catastrophic backtracking)', () => {
     // A long run of unmatched backticks would hang a backreference-based code-span regex (ReDoS).
-    // The single-backtick pattern is linear, so this returns effectively instantly.
     const start = Date.now();
     const out = escapeChangelogMentions('`'.repeat(100_000));
     expect(out).toContain('`');
@@ -157,7 +168,6 @@ describe('neutralizeDescriptionRefs', () => {
   const repo = 'https://github.com/octocat/hello';
 
   it('should remove a parenthesised ref that is duplicated in the appended label', () => {
-    // `(#467)` in the subject-derived description also appears as `closes #467` in the label.
     expect(neutralizeDescriptionRefs('failed queued batch (#467)', ['#475', '#467'], 'link', repo)).toBe(
       'failed queued batch',
     );
@@ -165,6 +175,10 @@ describe('neutralizeDescriptionRefs', () => {
 
   it('should remove a bare duplicated ref without leaving a double space', () => {
     expect(neutralizeDescriptionRefs('reverts #461 behaviour', ['#461'], 'escape', repo)).toBe('reverts behaviour');
+  });
+
+  it('should keep the parentheses of a description-only ref', () => {
+    expect(neutralizeDescriptionRefs('fix (#12)', [], 'escape', repo)).toBe('fix (\\#12)');
   });
 
   it('should escape a description-only ref in escape mode', () => {
@@ -201,5 +215,135 @@ describe('neutralizeDescriptionRefs', () => {
 
   it('should not leave a leading space when a stripped bare ref opens the description', () => {
     expect(neutralizeDescriptionRefs('#999 see here', [], 'strip', repo)).toBe('see here');
+  });
+});
+
+describe('removeDescriptionRefs', () => {
+  it('should remove the given refs and leave other refs and code spans as written', () => {
+    expect(removeDescriptionRefs('Fixed the parser (#720), see #12 (#720)', ['#720'])).toBe(
+      'Fixed the parser, see #12',
+    );
+    expect(removeDescriptionRefs('Kept `#720` in code (#720)', ['#720'])).toBe('Kept `#720` in code');
+  });
+});
+
+describe('renderChangelogEntryLine', () => {
+  const repo = 'https://github.com/octocat/hello';
+  const line = (entry: Parameters<typeof renderChangelogEntryLine>[0], suffix?: string) =>
+    renderChangelogEntryLine(entry, 'escape', repo, suffix);
+
+  it('should lead with the bold scope and follow the description with refs and the suffix', () => {
+    expect(line({ description: 'Fix parser', scope: 'cli', issueIds: ['#12'] }, ' _(a, b)_')).toBe(
+      '- **cli**: Fix parser (\\#12) _(a, b)_',
+    );
+  });
+
+  it("should show the lead-in in the scope's place", () => {
+    expect(line({ description: 'Add streaming', scope: 'api', leadIn: 'Streaming API' })).toBe(
+      '- **Streaming API**: Add streaming',
+    );
+  });
+
+  it('should fall back to the scope when the lead-in is empty', () => {
+    expect(line({ description: 'Add mock IPC', scope: 'ipc', leadIn: '' })).toBe('- **ipc**: Add mock IPC');
+  });
+
+  it('should render an entry with neither scope nor refs as the bare description', () => {
+    expect(line({ description: 'Fix parser' })).toBe('- Fix parser');
+  });
+
+  it('should not mark a breaking entry', () => {
+    const entry = { description: 'Drop node 18', breaking: true };
+    expect(line(entry)).toBe('- Drop node 18');
+  });
+
+  it('should label the PR and drop its duplicate from the description', () => {
+    expect(
+      renderChangelogEntryLine({ description: 'Fix parser (#5)', issueIds: ['#5'], prNumber: '#5' }, 'link', repo),
+    ).toBe('- Fix parser (PR [#5](https://github.com/octocat/hello/pull/5))');
+  });
+
+  it('should escape mentions in the scope and description', () => {
+    expect(line({ description: 'Thanks @octocat', scope: '@scope/pkg' })).toBe('- **`@scope/pkg`**: Thanks `@octocat`');
+  });
+
+  it.each([
+    ['bump @wdio/cli@^9.0.0.', 'bump `@wdio/cli@^9.0.0`.'],
+    ['install @wdio/cli@next', 'install `@wdio/cli@next`'],
+    ['move the @wdio/* packages', 'move the `@wdio/*` packages'],
+    ["handle @octocat's case", "handle `@octocat`'s case"],
+    ['see \\@octocat', 'see `@octocat`'],
+    ['keep `@octocat` as code', 'keep `@octocat` as code'],
+    ['accept ` in @octocat paths', 'accept \\` in `@octocat` paths'],
+    ['accept \\` in @octocat paths', 'accept \\` in `@octocat` paths'],
+    ['keep ``@scope/pkg uses `x` `` as code', 'keep ``@scope/pkg uses `x` `` as code'],
+    ['[search](https://github.com/search?q=@octocat)', '[search](https://github.com/search?q=@octocat)'],
+  ])('should write only the whole mention as code: %s', (description, expected) => {
+    expect(line({ description })).toBe(`- ${expected}`);
+  });
+
+  it('should place a trusted description suffix before refs without escaping its author mention', () => {
+    expect(
+      line({
+        description: 'Fix parser for @octocat',
+        issueIds: ['#12'],
+        descriptionSuffix: ', thank you @hubot',
+      }),
+    ).toBe('- Fix parser for `@octocat`, thank you @hubot (\\#12)');
+  });
+
+  it('should escape a comment opener formed across the description suffix boundary', () => {
+    expect(line({ description: 'Fix <!-', issueIds: ['#12'], descriptionSuffix: '- thank you @hubot' })).toBe(
+      '- Fix &lt;!-- thank you @hubot (\\#12)',
+    );
+  });
+
+  it('should escape a credited entry exactly as it escapes the same entry without the suffix', () => {
+    const entry = { description: 'use `foo and @octocat', scope: 'a`b', issueIds: ['#12'] };
+    const suffix = ', thank you @hubot';
+
+    expect(line({ ...entry, descriptionSuffix: suffix })).toBe(line(entry).replace(' (\\#12)', `${suffix} (\\#12)`));
+  });
+
+  it('should put a description suffix after the description without its closing full stop', () => {
+    expect(line({ description: 'Fixed the parser.', issueIds: ['#12'], descriptionSuffix: ', thank you @hubot' })).toBe(
+      '- Fixed the parser, thank you @hubot (\\#12)',
+    );
+  });
+
+  it('should keep other closing punctuation before a description suffix', () => {
+    expect(line({ description: 'Add Node 22!', descriptionSuffix: ', thank you @hubot' })).toBe(
+      '- Add Node 22!, thank you @hubot',
+    );
+    expect(line({ description: 'Handle foo...', descriptionSuffix: ', thank you @hubot' })).toBe(
+      '- Handle foo..., thank you @hubot',
+    );
+  });
+
+  it('should keep a private-use character in an entry with no suffix', () => {
+    expect(line({ description: 'icon \uE000 glyph' })).toBe('- icon \uE000 glyph');
+  });
+
+  describe('comment openers', () => {
+    it('should escape one in the description, scope and lead-in', () => {
+      expect(line({ description: 'handle <!-- in templates', scope: 'a<!--' })).toBe(
+        '- **a&lt;!--**: handle &lt;!-- in templates',
+      );
+      expect(line({ description: 'four', leadIn: 'c<!--' })).toBe('- **c&lt;!--**: four');
+    });
+
+    it('should break one inside a code span with a zero-width space', () => {
+      expect(line({ description: 'escape `<!--` in output' })).toBe('- escape `<!\u200B--` in output');
+    });
+
+    it('should escape one between escaped backticks, which are not a code span', () => {
+      expect(line({ description: 'handle \\`<!-- template -->\\` markers' })).toBe(
+        '- handle \\`&lt;!-- template -->\\` markers',
+      );
+    });
+
+    it('should treat a code span after an escaped backslash as a code span', () => {
+      expect(line({ description: 'show \\\\`<!--` here' })).toBe('- show \\\\`<!\u200B--` here');
+    });
   });
 });

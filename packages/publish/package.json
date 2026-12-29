@@ -1,6 +1,6 @@
 {
   "name": "@releasekit/publish",
-  "version": "0.41.2",
+  "version": "0.50.0",
   "description": "Publish packages to npm and crates.io with git tagging and GitHub releases",
   "type": "module",
   "module": "./dist/index.js",
@@ -27,7 +27,8 @@
     "dev": "tsup --watch",
     "clean": "rm -rf dist coverage .turbo",
     "test": "vitest run",
-    "test:unit": "vitest run --coverage",
+    "test:unit": "vitest run --dir test/unit",
+    "test:integration": "vitest run --dir test/integration",
     "test:coverage": "vitest run --coverage",
     "lint": "biome check .",
     "typecheck": "tsc --noEmit"
@@ -74,14 +75,13 @@
     "@releasekit/core": "workspace:*",
     "@releasekit/git": "workspace:*",
     "@types/node": "catalog:",
-    "@types/semver": "catalog:",
     "@vitest/coverage-v8": "catalog:",
-    "npm-packlist": "^10.0.4",
+    "npm-packlist": "^11.3.2",
     "tsup": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.12"
   }
 }

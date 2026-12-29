@@ -1,7 +1,5 @@
-import type { VersionOutput } from '@releasekit/core';
+import { type VersionOutput, warn } from '@releasekit/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
-// --- Mocks ---
 
 const mockFsExistsSync = vi.fn().mockReturnValue(false);
 const mockFsReadFileSync = vi.fn();
@@ -18,7 +16,8 @@ vi.mock('node:fs', () => ({
 const mockLoadCIConfig = vi.fn();
 const mockLoadConfig = vi.fn();
 
-vi.mock('@releasekit/config', () => ({
+vi.mock('@releasekit/config', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@releasekit/config')>()),
   loadCIConfig: (...args: unknown[]) => mockLoadCIConfig(...args),
   loadConfig: (...args: unknown[]) => mockLoadConfig(...args),
 }));
@@ -37,6 +36,12 @@ vi.mock('@releasekit/core', async (importOriginal) => {
 });
 
 const mockRunRelease = vi.fn();
+
+// Base resolution runs git in projectDir; the fake answers it without a repository.
+vi.mock('@releasekit/git', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@releasekit/git')>();
+  return { ...actual, createGitCli: () => new actual.FakeGit() };
+});
 
 vi.mock('../../src/release.js', () => ({
   runRelease: (...args: unknown[]) => mockRunRelease(...args),
@@ -71,8 +76,6 @@ vi.mock('../../src/standing-pr/standing-pr.js', () => ({
   fetchStandingPRSnapshot: (...args: unknown[]) => mockFetchStandingPRSnapshot(...args),
 }));
 
-// --- Fixtures ---
-
 const versionOutputWithChanges: VersionOutput = {
   dryRun: true,
   updates: [{ packageName: 'test-pkg', newVersion: '1.1.0', filePath: 'package.json' }],
@@ -96,8 +99,6 @@ const defaultContext = {
   repo: 'repo',
   token: 'test-token',
 };
-
-// --- Tests ---
 
 describe('runPreview', () => {
   let runPreview: typeof import('../../src/preview/preview.js').runPreview;
@@ -138,8 +139,33 @@ describe('runPreview', () => {
       expect(mockPostOrUpdateComment).toHaveBeenCalled();
     });
 
+    it('should render refs per notes.changelog.refs, and link them when notes.changelog is false', async () => {
+      mockRunRelease.mockResolvedValue({
+        versionOutput: {
+          ...versionOutputWithChanges,
+          changelogs: [
+            {
+              ...versionOutputWithChanges.changelogs[0],
+              repoUrl: 'https://github.com/octocat/hello',
+              entries: [{ type: 'fixed', description: 'Fix parser', issueIds: ['#12'] }],
+            },
+          ],
+        },
+        notesGenerated: false,
+      });
+
+      mockLoadConfig.mockReturnValue({ notes: { changelog: { refs: 'strip' } } });
+      await runPreview({ projectDir: '/test', dryRun: false, target: '@test/package' });
+      mockLoadConfig.mockReturnValue({ notes: { changelog: false } });
+      await runPreview({ projectDir: '/test', dryRun: false, target: '@test/package' });
+
+      const [stripped, linked] = mockPostOrUpdateComment.mock.calls.map((call) => call[2] as string);
+      expect(stripped).toContain('> - Fix parser\n');
+      expect(linked).toContain('> - Fix parser ([#12](https://github.com/octocat/hello/issues/12))');
+    });
+
     it('should skip when CI config disables preview', async () => {
-      mockLoadCIConfig.mockReturnValue({ prPreview: { enabled: false, refreshAfterRelease: false } });
+      mockLoadCIConfig.mockReturnValue({ prPreview: { enabled: false, markStaleAfterRelease: false } });
 
       await runPreview({ projectDir: '/test', dryRun: false, target: '@test/package' });
 
@@ -149,7 +175,7 @@ describe('runPreview', () => {
 
     it('should run when CI config enables preview', async () => {
       mockLoadCIConfig.mockReturnValue({
-        prPreview: { enabled: true, refreshAfterRelease: false },
+        prPreview: { enabled: true, markStaleAfterRelease: false },
         releaseTrigger: 'commit',
       });
 
@@ -197,15 +223,12 @@ describe('runPreview', () => {
   describe('standing release PR skip', () => {
     afterEach(() => {
       delete process.env.GITHUB_EVENT_PATH;
-      // clearAllMocks() (in beforeEach) clears calls but not return-value impls, so reset the fs
-      // mocks explicitly — otherwise withHeadRef's `existsSync → true` leaks into later tests.
-      mockFsExistsSync.mockReturnValue(false);
+      // clearAllMocks() in beforeEach keeps mock implementations, so withHeadRef's payload would leak into later tests.
       mockFsReadFileSync.mockReset();
     });
 
     function withHeadRef(ref: string): void {
       process.env.GITHUB_EVENT_PATH = '/tmp/event.json';
-      mockFsExistsSync.mockReturnValue(true);
       mockFsReadFileSync.mockReturnValue(JSON.stringify({ pull_request: { head: { ref } } }));
     }
 
@@ -421,7 +444,7 @@ describe('runPreview', () => {
 
         await runPreview({ projectDir: '/test', dryRun: false, target: '@test/package' });
 
-        expect(mockRunRelease).toHaveBeenCalledWith(expect.objectContaining({ bump: 'major', prerelease: true }));
+        expect(mockRunRelease).toHaveBeenCalledWith(expect.objectContaining({ bump: 'premajor', prerelease: true }));
       });
     });
 
@@ -474,7 +497,7 @@ describe('runPreview', () => {
 
         await runPreview({ projectDir: '/test', dryRun: false, target: '@test/package' });
 
-        // minor + prerelease composes to preminor so an existing prerelease escalates a fresh
+        // minor & prerelease compose to preminor so an existing prerelease escalates a fresh
         // line rather than degrading to a prerelease increment.
         expect(mockRunRelease).toHaveBeenCalledWith(expect.objectContaining({ bump: 'preminor', prerelease: true }));
       });
@@ -590,9 +613,6 @@ describe('runPreview', () => {
       });
 
       it('should surface the gate reason in the banner when channel:prerelease + scope but no bump (honest preview)', async () => {
-        // Reproduces the wdio-desktop-mobile scenario: channel:prerelease + scope:tauri.
-        // The OLD preview lied — it showed a version bump table because scope was present.
-        // The NEW preview matches the gate's verdict: this PR will NOT trigger a release.
         mockLoadCIConfig.mockReturnValue({
           releaseTrigger: 'label',
           scopeLabels: { 'scope:tauri': '@wdio/tauri-*' },
@@ -601,14 +621,11 @@ describe('runPreview', () => {
 
         await runPreview({ projectDir: '/test', dryRun: false });
 
-        // Critically: runRelease (which would compute the misleading version bump) is NOT called.
         expect(mockRunRelease).not.toHaveBeenCalled();
 
         const body = mockPostOrUpdateComment.mock.calls[0][2] as string;
         expect(body).toContain('No bump label detected');
-        // The gate reason — surfaced via labelContext.gateReason — explains exactly why.
         expect(body).toContain('channel:prerelease');
-        // No version bump table is rendered.
         expect(body).not.toContain('### Packages');
       });
 
@@ -631,8 +648,7 @@ describe('runPreview', () => {
         await runPreview({ projectDir: '/test', dryRun: false, target: '@test/package' });
 
         const callArgs = mockRunRelease.mock.calls[0][0];
-        // Per gate semantics: release:graduate causes bump to be auto-detected from commits.
-        // bump label magnitude is not propagated when graduation is the primary intent.
+        // Per gate semantics, release:graduate auto-detects the bump from commits.
         expect(callArgs.bump).toBeUndefined();
         expect(callArgs.stable).toBe(true);
       });
@@ -680,8 +696,6 @@ describe('runPreview', () => {
 
       await runPreview({ projectDir: '/test', dryRun: false, target: '@test/package' });
 
-      // Per-PR evaluation: scope label alone is not a release trigger in label mode —
-      // the gate would block, so the preview must show "won't release" too.
       expect(mockRunRelease).not.toHaveBeenCalled();
       expect(mockPostOrUpdateComment).toHaveBeenCalledWith(
         expect.anything(),
@@ -720,9 +734,6 @@ describe('runPreview', () => {
     });
 
     it('should NOT release in label mode for scope-only PR — gate requires bump or stable label', async () => {
-      // Aligned with gate semantics: in label trigger mode, scope alone does not trigger
-      // a release. The user must add bump:* or release:graduate. Conventional-commits-driven
-      // bumps are only supported in commit trigger mode.
       mockLoadCIConfig.mockReturnValue({
         releaseTrigger: 'label',
         scopeLabels: {
@@ -747,8 +758,7 @@ describe('runPreview', () => {
 
       await runPreview({ projectDir: '/test', dryRun: false, target: '@test/package' });
 
-      // Banner shows the LABEL NAME (what the author can recognise on the PR), not the
-      // configured glob pattern. result.target still uses the pattern.
+      // The banner shows the label name the author recognises on the PR, not the configured glob pattern.
       expect(mockPostOrUpdateComment).toHaveBeenCalledWith(
         expect.anything(),
         1,
@@ -786,7 +796,7 @@ describe('runPreview', () => {
       expect(callArgs.target).toBe('@test/package');
     });
 
-    it('should throw when no scope label matched and no target provided (commit mode)', async () => {
+    it('should preview every changed package when no scope label matched and no target provided (commit mode)', async () => {
       mockLoadCIConfig.mockReturnValue({
         releaseTrigger: 'commit',
         scopeLabels: {
@@ -795,7 +805,9 @@ describe('runPreview', () => {
       });
       mockFetchPRLabels.mockResolvedValue(['bug']);
 
-      await expect(runPreview({ projectDir: '/test', dryRun: false })).rejects.toThrow('No scope specified');
+      await runPreview({ projectDir: '/test', dryRun: false });
+
+      expect(mockRunRelease).toHaveBeenCalledWith(expect.objectContaining({ target: undefined }));
     });
 
     it('should not throw in label mode with no labels when scopeLabels configured (no release will happen)', async () => {
@@ -817,7 +829,7 @@ describe('runPreview', () => {
       );
     });
 
-    it('should throw in label mode when bump label present but no scope label and no target', async () => {
+    it('should preview every changed package in label mode when bump label present but no scope label and no target', async () => {
       mockLoadCIConfig.mockReturnValue({
         releaseTrigger: 'label',
         scopeLabels: {
@@ -826,7 +838,9 @@ describe('runPreview', () => {
       });
       mockFetchPRLabels.mockResolvedValue(['bump:patch']);
 
-      await expect(runPreview({ projectDir: '/test', dryRun: false })).rejects.toThrow('No scope specified');
+      await runPreview({ projectDir: '/test', dryRun: false });
+
+      expect(mockRunRelease).toHaveBeenCalledWith(expect.objectContaining({ target: undefined, bump: 'patch' }));
     });
 
     it('should not throw when release:immediate is set with a bump label but no scope label and no target', async () => {
@@ -959,12 +973,9 @@ describe('runPreview', () => {
     });
 
     it('should exclude packages outside standing PR scope from the merge prediction table', async () => {
-      // The standing PR only knows about 'queued-pkg'. This PR's runRelease result includes
-      // 'test-pkg' (outside standing scope). After the fix, 'test-pkg' must not appear as
-      // a new-from-pr row in the After-merge table.
+      // The standing PR only knows about 'queued-pkg'.
       mockLoadCIConfig.mockReturnValue({ releaseStrategy: 'standing-pr', releaseTrigger: 'commit' });
       mockFetchStandingPRSnapshot.mockResolvedValue(makeSnapshot());
-      // runRelease returns test-pkg (not in standing PR scope) and queued-pkg (is in scope)
       mockRunRelease.mockResolvedValue({
         versionOutput: {
           dryRun: true,
@@ -998,10 +1009,8 @@ describe('runPreview', () => {
       await runPreview({ projectDir: '/test', dryRun: false, target: '@test/package' });
 
       const body = mockPostOrUpdateComment.mock.calls[0]?.[2] as string;
-      // queued-pkg is in the standing PR scope — must appear as a table row (escalated)
       expect(body).toContain('| `queued-pkg`');
-      // test-pkg is outside standing PR scope — must NOT appear as a merge-table row
-      // (it still appears in the changelog section as <b>test-pkg</b>, which is correct)
+      // Still listed in the changelog section, just not in the merge table.
       expect(body).not.toContain('| `test-pkg`');
       expect(body).toContain('<b>test-pkg</b>');
     });
@@ -1031,7 +1040,6 @@ describe('runPreview', () => {
 
       await runPreview({ projectDir: '/test', dryRun: false, target: '@test/package' });
 
-      // runRelease should be called WITHOUT bump derived from the label
       expect(mockRunRelease).toHaveBeenCalled();
       const callArg = mockRunRelease.mock.calls[0]?.[0] as { bump?: string };
       expect(callArg?.bump).toBeUndefined();
@@ -1040,7 +1048,6 @@ describe('runPreview', () => {
     it('should NOT throw "No scope specified" in standing-pr advisory mode', async () => {
       mockLoadCIConfig.mockReturnValue(ciWithLabels({ scopeLabels: { 'scope:foo': '@scope/foo' } }));
       mockFetchPRLabels.mockResolvedValue(['bump:patch']); // no scope label, no --target
-      // Without the advisory bypass this would throw "No scope specified"
       await runPreview({ projectDir: '/test', dryRun: false });
       expect(mockPostOrUpdateComment).toHaveBeenCalled();
     });
@@ -1066,8 +1073,6 @@ describe('runPreview', () => {
 
     it('should run version analysis with commit-driven bump when release:immediate is set without a bump label', async () => {
       // Mirrors the bypass workflow: `releasekit release` with no --bump runs commit-driven.
-      // Previously the preview required a bump:* label and rendered "no release", contradicting
-      // the "bypassing the standing PR for a direct release" banner.
       mockLoadCIConfig.mockReturnValue(ciWithLabels({ scopeLabels: { 'scope:all': '*' } }));
       mockFetchPRLabels.mockResolvedValue(['release:immediate', 'scope:all']);
 
@@ -1106,21 +1111,34 @@ describe('runPreview', () => {
 
       afterEach(() => {
         process.env = { ...originalEnv };
-        mockFsExistsSync.mockReturnValue(false);
+        mockFsReadFileSync.mockReset();
       });
 
-      it('should pass prBaseSha as baseRef to runRelease in advisory mode', async () => {
+      it("should pass no baseRef when HEAD has no merge base with the event's base SHA", async () => {
         mockLoadCIConfig.mockReturnValue(ciWithLabels());
-        mockFetchPRLabels.mockResolvedValue([]); // no bump label — advisory mode
+        mockFetchPRLabels.mockResolvedValue([]); // no bump label - advisory mode
 
         process.env.GITHUB_EVENT_PATH = '/tmp/event.json';
-        mockFsExistsSync.mockReturnValue(true);
         mockFsReadFileSync.mockReturnValue(JSON.stringify({ pull_request: { base: { sha: 'pr-base-sha-abc' } } }));
 
         await runPreview({ projectDir: '/test', dryRun: false, target: '@test/package' });
 
         const callArg = mockRunRelease.mock.calls[0]?.[0] as { baseRef?: string } | undefined;
-        expect(callArg?.baseRef).toBe('pr-base-sha-abc');
+        expect(callArg?.baseRef).toBeUndefined();
+      });
+
+      it("should not scope from another PR's event, and should warn", async () => {
+        mockLoadCIConfig.mockReturnValue(ciWithLabels());
+        mockFetchPRLabels.mockResolvedValue([]);
+
+        process.env.GITHUB_EVENT_PATH = '/tmp/event.json';
+        mockFsReadFileSync.mockReturnValue(JSON.stringify({ pull_request: { number: 7, base: { sha: 'pr-7-base' } } }));
+
+        await runPreview({ projectDir: '/test', dryRun: false, target: '@test/package' });
+
+        const callArg = mockRunRelease.mock.calls[0]?.[0] as { baseRef?: string } | undefined;
+        expect(callArg?.baseRef).toBeUndefined();
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('no pull_request event for PR #1'));
       });
 
       it('should NOT extract prBaseSha when release:immediate is set (not advisory mode)', async () => {
@@ -1128,13 +1146,12 @@ describe('runPreview', () => {
         mockFetchPRLabels.mockResolvedValue(['release:immediate', 'bump:patch']);
 
         process.env.GITHUB_EVENT_PATH = '/tmp/event.json';
-        mockFsExistsSync.mockReturnValue(true);
         mockFsReadFileSync.mockReturnValue(JSON.stringify({ pull_request: { base: { sha: 'should-not-be-used' } } }));
 
         await runPreview({ projectDir: '/test', dryRun: false, target: '@test/package' });
 
-        // The event payload is read once (for the standing-PR guard), but immediate mode is not
-        // advisory, so prBaseSha is never extracted from it — baseRef stays undefined.
+        // The payload is still read for the standing-PR guard, but immediate mode isn't advisory, so prBaseSha is
+        // never extracted.
         const callArg = mockRunRelease.mock.calls[0]?.[0] as { baseRef?: string } | undefined;
         expect(callArg?.baseRef).toBeUndefined();
       });
@@ -1149,6 +1166,7 @@ describe('runPreview', () => {
 
         const callArg = mockRunRelease.mock.calls[0]?.[0] as { baseRef?: string } | undefined;
         expect(callArg?.baseRef).toBeUndefined();
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('no pull_request event for PR #1'));
       });
 
       it('should not set baseRef when event file does not exist', async () => {
@@ -1156,7 +1174,9 @@ describe('runPreview', () => {
         mockFetchPRLabels.mockResolvedValue([]);
 
         process.env.GITHUB_EVENT_PATH = '/tmp/nonexistent-event.json';
-        mockFsExistsSync.mockReturnValue(false);
+        mockFsReadFileSync.mockImplementation(() => {
+          throw Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' });
+        });
 
         await runPreview({ projectDir: '/test', dryRun: false, target: '@test/package' });
 
@@ -1169,7 +1189,6 @@ describe('runPreview', () => {
         mockFetchPRLabels.mockResolvedValue([]);
 
         process.env.GITHUB_EVENT_PATH = '/tmp/event.json';
-        mockFsExistsSync.mockReturnValue(true);
         mockFsReadFileSync.mockReturnValue('not valid json {{{{');
 
         await expect(

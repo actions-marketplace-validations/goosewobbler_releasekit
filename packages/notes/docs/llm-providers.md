@@ -1,6 +1,6 @@
 # LLM Providers
 
-`@releasekit/notes` can use an LLM to enhance changelog entries, generate summaries, or produce prose release notes. All LLM configuration lives under `notes.releaseNotes.llm` in `releasekit.config.json`.
+`@releasekit/notes` can use an LLM to shape release notes: rewrite and group their entries, add a summary, or write prose. `CHANGELOG.md` is always rendered from the commit-derived entries. All LLM configuration lives under `notes.releaseNotes.llm` in `releasekit.config.json`.
 
 ## Supported Providers
 
@@ -8,8 +8,8 @@
 |---|---|---|
 | `openai` | OpenAI (GPT models) | `OPENAI_API_KEY` |
 | `anthropic` | Anthropic (Claude models) | `ANTHROPIC_API_KEY` |
-| `ollama` | Ollama (local models) | None |
-| `openai-compatible` | Any OpenAI-compatible endpoint | Varies |
+| `ollama` | Ollama, local or Cloud | None locally; `OLLAMA_API_KEY` for Cloud |
+| `openai-compatible` | Any OpenAI-compatible endpoint | `OPENAI_API_KEY`, if the endpoint needs a key |
 
 ---
 
@@ -26,13 +26,13 @@ releasekit-notes auth anthropic
 releasekit-notes auth openai --key sk-...
 ```
 
-Alternatively, set the provider's environment variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, etc.). Environment variables take precedence over stored keys.
+In CI, set the provider's environment variable instead. ReleaseKit uses `llm.apiKey` from the config, then a stored key, then the environment variable. In the config, write `"{env:NAME}"` rather than the key itself.
 
 ---
 
 ## Provider Setup
 
-Model names change frequently — check your provider's documentation for the current model IDs. As a general guide: **mini/haiku-tier models** are fast and cheap, suitable for most changelog enhancement; **standard/sonnet-tier models** produce higher-quality output and are worth the extra cost for public-facing release notes.
+Model names change frequently — check your provider's documentation for the current model IDs. As a general guide: **mini/haiku-tier models** are fast and cheap, suitable for most release-notes enhancement; **standard/sonnet-tier models** produce higher-quality output and are worth the extra cost for public-facing release notes.
 
 ### OpenAI
 
@@ -74,9 +74,9 @@ Set `ANTHROPIC_API_KEY` or run `releasekit-notes auth anthropic`.
 
 See the [Anthropic models documentation](https://docs.anthropic.com/en/docs/about-claude/models) for current model IDs.
 
-### Ollama (local)
+### Ollama
 
-Ollama runs entirely on your machine — no API key required.
+A local Ollama needs no API key.
 
 ```bash
 # Pull a model first
@@ -97,7 +97,7 @@ ollama pull llama3.2
 }
 ```
 
-Ollama defaults to `http://localhost:11434`. Override with `baseURL` if needed. See the [Ollama model library](https://ollama.com/library) for available models.
+The default server is `http://localhost:11434`. Set `baseURL` or `OLLAMA_BASE_URL` for another one, and `OLLAMA_API_KEY` if it needs a key, as Ollama Cloud (`https://ollama.com`) does. See the [Ollama model library](https://ollama.com/library) for available models.
 
 ### OpenAI-Compatible Endpoint
 
@@ -118,7 +118,7 @@ For self-hosted or third-party OpenAI-compatible APIs (LM Studio, vLLM, Azure Op
 }
 ```
 
-Set `baseURL` to the endpoint's base path and `model` to the model ID accepted by that endpoint. If authentication is required, set `apiKey` in the config or store it with `releasekit-notes auth openai-compatible`.
+Set `baseURL` to the endpoint's base path and `model` to the model ID accepted by that endpoint. If the endpoint needs a key, set `OPENAI_API_KEY`, store one with `releasekit-notes auth openai-compatible`, or set `"apiKey": "{env:MY_KEY}"`.
 
 ---
 
@@ -128,7 +128,7 @@ Tasks are configured under `llm.tasks`. Multiple tasks can be enabled simultaneo
 
 ### `enhance`
 
-Rewrites each changelog entry description to be clearer and more user-facing.
+Rewrites each entry description in the release notes to be clearer and more user-facing.
 
 **Input:** `"fix: npe in auth middleware when token is null"`
 **Output:** `"Fix crash during authentication when no token is provided"`
@@ -143,11 +143,11 @@ Entry descriptions are processed in parallel (default concurrency: `5`). Adjust 
 { "concurrency": 3 }
 ```
 
-When `enhance` and `categorize` are both enabled, the pipeline runs a single combined `enhanceAndCategorize` call — see [Combined enhance + categorize](#combined-enhance--categorize). The combined call also generates `leadIn` phrases, scope assignments, and breaking flags. These drive scope grouping, breaking change re-routing, and `**leadIn**: description` formatting in the built-in renderer — none of which are available when running `enhance` alone. Routine fixes and bumps receive no `leadIn`.
+When `enhance` and `categorize` are both enabled, the pipeline runs a single combined `enhanceAndCategorize` call - see [Combined enhance + categorize](#combined-enhance--categorize). The combined call also generates scope assignments and the `leadIn` phrases behind the built-in renderer's `**leadIn**: description` formatting; `enhance` alone produces neither. Routine fixes and bumps receive no `leadIn`.
 
 ### `summarize`
 
-Generates a one-paragraph summary of the entire release, added to the template context as `enhanced.summary`.
+Generates a 2–3 sentence summary of the entire release, added to the template context as `enhanced.summary`. The built-in renderer prints it above the entries, unless `releaseNotes` prose replaces them.
 
 ```json
 { "tasks": { "summarize": true } }
@@ -155,7 +155,7 @@ Generates a one-paragraph summary of the entire release, added to the template c
 
 ### `categorize`
 
-Groups entries into user-friendly categories rather than conventional commit types. The result is available in templates as `enhanced.categories`.
+Groups entries into user-friendly categories rather than conventional commit types. The result is available in release-notes templates as `sections`.
 
 ```json
 { "tasks": { "categorize": true } }
@@ -165,7 +165,6 @@ Groups entries into user-friendly categories rather than conventional commit typ
 
 | Name | Description |
 |------|-------------|
-| `Breaking` | Breaking changes that require user action to upgrade |
 | `New` | New features and capabilities |
 | `Changed` | Changes to existing functionality |
 | `Fixed` | Bug fixes |
@@ -192,23 +191,23 @@ Control the render order of categories with `categoryOrder`. The `Breaking` cate
 
 ### `releaseNotes`
 
-Generates complete prose release notes for the version — suitable for a GitHub release body. Available in the pipeline result as `releaseNotes` and used automatically when `publish.githubRelease.body` is set to `"releaseNotes"`.
+Generates complete prose release notes for the version — suitable for a GitHub release body. It becomes the GitHub release body unless `publish.githubRelease.body` is `"changelog"`, `"generated"` or `"none"`.
 
 ```json
 { "tasks": { "releaseNotes": true } }
 ```
 
-You do not need `mode` or `file` configured for this task — the generated text is passed through the pipeline even without file output.
+You don't need `file` configured for this task: the text reaches the GitHub release without it.
 
 ### Links section
 
-When LLM categorisation is active, you can configure the built-in renderer to append a links section (migration guides, changelogs, etc.) to each release. This is configured on `notes.releaseNotes.links`, not inside `llm`. See [notes.releaseNotes.links](./configuration.md#notesreleasenoteslinks) in the configuration reference.
+When LLM categorisation is active, you can configure the built-in renderer to append a links section (migration guides, changelogs, etc.) to each release. It's configured on [`notes.releaseNotes.links`](../../../docs/configuration.md#notesreleasenoteslinks), not inside `llm`.
 
 ---
 
 ## Combined enhance + categorize
 
-When both `enhance: true` and `categorize: true` are set, the pipeline makes a **single LLM call** (`enhanceAndCategorize`) that rewrites descriptions, assigns categories, generates `leadIn` phrases, identifies scopes, and flags breaking changes — all in one pass. This is more efficient than two sequential calls and is the recommended configuration when using both tasks.
+When both `enhance: true` and `categorize: true` are set, the pipeline makes a **single LLM call** (`enhanceAndCategorize`) that rewrites descriptions, assigns categories, generates `leadIn` phrases and identifies scopes, all in one pass. This is more efficient than two sequential calls and is the recommended configuration when using both tasks.
 
 ```json
 { "tasks": { "enhance": true, "categorize": true } }
@@ -249,32 +248,19 @@ To customise the prompt for the combined call, use the `enhanceAndCategorize` ke
 }
 ```
 
-If you need fully custom output formatting, use the [templates system](./templates.md) instead — it operates on the pipeline result after all LLM tasks have run.
+If you need fully custom output formatting, use the [templates system](./templates.md) instead — release-notes templates get the result after all LLM tasks have run.
 
 ---
 
 ## CLI Flags
 
-LLM options can also be set via CLI flags without a config file:
+The `--llm-*` flags set LLM options without a config file. Every flag is in the [CLI reference](../../../docs/cli.md#releasekit-notes-generate).
 
 ```bash
 releasekit-notes \
+  --input version-output.json \
+  --release-notes-dir release-notes \
   --llm-provider anthropic \
-  --llm-model claude-haiku-4-5 \
-  --llm-tasks enhance,release-notes \
-  --input version-output.json
-```
-
-> **Task name format:** CLI flags use kebab-case (`release-notes`), while the config file uses camelCase (`releaseNotes`). The mapping is: `enhance` → `enhance`, `categorize` → `categorize`, `summarize` → `summarize`, `releaseNotes` → `release-notes`.
-
-Use `--no-llm` to disable LLM processing even when it is configured:
-
-```bash
-releasekit-notes --no-llm
-```
-
-Use `--no-release-notes` to disable release notes entirely (including LLM):
-
-```bash
-releasekit-notes --no-release-notes
+  --llm-model <your-model> \
+  --llm-tasks enhance,release-notes
 ```

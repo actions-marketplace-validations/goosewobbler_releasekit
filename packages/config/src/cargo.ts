@@ -9,9 +9,21 @@ export interface CargoManifest {
   [key: string]: unknown;
 }
 
-export function parseCargoToml(cargoPath: string): CargoManifest {
-  const content = fs.readFileSync(cargoPath, 'utf-8');
-  return TOML.parse(content) as CargoManifest;
+export function parseCargoToml(cargoPath: string, content?: string): CargoManifest {
+  return TOML.parse(content ?? fs.readFileSync(cargoPath, 'utf-8')) as CargoManifest;
+}
+
+/** False for a virtual workspace manifest, which has no [package]. */
+export function isCrateVersioned(
+  manifest: CargoManifest,
+): manifest is CargoManifest & { package: NonNullable<CargoManifest['package']> & { name: string } } {
+  return !!manifest.package?.name;
+}
+
+export function isCratePublishable(manifest: CargoManifest): boolean {
+  const publish = manifest.package?.publish;
+  const noRegistries = Array.isArray(publish) && publish.length === 0;
+  return publish !== false && !noRegistries;
 }
 
 export function isCargoToml(filePath: string): boolean {

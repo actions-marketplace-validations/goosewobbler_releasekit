@@ -20,6 +20,7 @@ export interface ActionInputs {
   skipGithubRelease?: string;
   skipVerification?: string;
   reconcile?: string;
+  ack?: string;
   pr?: string;
   repo?: string;
   previewPrerelease?: string;
@@ -30,6 +31,11 @@ export interface ActionInputs {
 export interface RunActionOptions {
   cliPath?: string;
 }
+
+export const MODES: Record<
+  string,
+  { supportsDryRun: boolean; pushes: boolean | 'with-apply'; buildArgs(input: ActionInputs): string[] }
+>;
 
 export function buildReleaseArgs(input: ActionInputs): string[];
 export function buildPreviewArgs(input: ActionInputs): string[];

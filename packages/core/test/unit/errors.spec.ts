@@ -69,7 +69,6 @@ describe('ReleaseKitError', () => {
       const error = new TestError('Test message', []);
       error.logError();
 
-      // Only the error message, no suggestions
       expect(consoleSpy).toHaveBeenCalledTimes(1);
 
       consoleSpy.mockRestore();
@@ -92,6 +91,25 @@ describe('ReleaseKitError', () => {
       expect(ReleaseKitError.isReleaseKitError(undefined)).toBe(false);
       expect(ReleaseKitError.isReleaseKitError('error')).toBe(false);
       expect(ReleaseKitError.isReleaseKitError({})).toBe(false);
+    });
+
+    it('should recognise an error from another copy of this module', async () => {
+      vi.resetModules();
+      const other = await import('../../src/errors.js');
+      class OtherCopyError extends other.ReleaseKitError {
+        readonly code = 'CONFIG_ERROR';
+        readonly suggestions: string[] = [];
+      }
+      const error = new OtherCopyError('from the other copy');
+
+      expect(other.ReleaseKitError).not.toBe(ReleaseKitError);
+      expect(error instanceof ReleaseKitError).toBe(false);
+      expect(ReleaseKitError.isReleaseKitError(error)).toBe(true);
+    });
+
+    it('should keep the brand out of enumerable properties', () => {
+      const error = new TestError('Test');
+      expect(Object.getOwnPropertySymbols({ ...error })).toEqual([]);
     });
   });
 });

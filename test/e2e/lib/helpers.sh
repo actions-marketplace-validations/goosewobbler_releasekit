@@ -50,6 +50,27 @@ $config_json
 EOF
 }
 
+package_dist() {
+  if [[ -d "$RELEASEKIT_ROOT/packages/$1" ]]; then
+    echo "$RELEASEKIT_ROOT/packages/$1/dist"
+  else
+    echo "$RELEASEKIT_ROOT/@releasekit/$1/dist"
+  fi
+}
+
+# Writes a missing version record from the repo's release tags, as `releasekit init --tag-template` does when a
+# project adopts ReleaseKit, so a test's tags stand for its earlier releases. A failure leaves the record missing,
+# for the CLI to report.
+adopt_releases() {
+  [[ -f releasekit.versions.json ]] && return 0
+  # A file URL, as an import of a Windows path fails.
+  node --input-type=module -e "
+    import { pathToFileURL } from 'node:url';
+    const { initVersionRecord, loadConfig } = await import(pathToFileURL(process.argv[1]).href);
+    await initVersionRecord({ cwd: process.cwd(), tagTemplate: loadConfig().tagTemplate, followConfig: true });
+  " "$(package_dist version)/index.js" >/dev/null 2>&1 || true
+}
+
 run_cli() {
   local cmd="$1"
   shift
@@ -60,6 +81,10 @@ run_cli() {
     pkg_name="release"
   else
     pkg_name="${cmd#releasekit-}"
+  fi
+
+  if [[ "$pkg_name" == "release" || "$pkg_name" == "version" ]]; then
+    adopt_releases
   fi
 
   if [[ -d "$RELEASEKIT_ROOT/packages/$pkg_name" ]]; then
@@ -88,9 +113,7 @@ run_cli_json() {
     cat "$stderrfile" >&2
   fi
 
-  # Output the JSON (stdout only). Unwrap the uniform CLI envelope ({ schemaVersion, status, data, … })
-  # to its data payload so callers read result fields (.versionOutput, …) directly. Output that isn't
-  # an envelope — non-JSON, or a command that isn't enveloped yet — passes through unchanged.
+  # Print stdout's JSON, unwrapping an envelope to its data so callers read result fields directly.
   if jq -e 'type == "object" and has("schemaVersion") and has("data")' "$tmpfile" >/dev/null 2>&1; then
     jq '.data' "$tmpfile"
   else

@@ -1,16 +1,21 @@
+import { realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { PipelineError, type PublishOutput } from '@releasekit/publish';
 import { describe, expect, it, vi } from 'vitest';
 import { createStandingPRCommand } from '../../src/commands/standing-pr-command.js';
 
 vi.mock('../../src/standing-pr/standing-pr.js', () => ({
   runStandingPRUpdate: vi.fn().mockResolvedValue({ action: 'noop' }),
   runStandingPRPublish: vi.fn().mockResolvedValue(null),
+  runStandingPRMerge: vi.fn().mockResolvedValue(null),
+  resolveStandingRelease: vi.fn().mockResolvedValue(null),
 }));
+
+const projectDir = realpathSync(tmpdir());
 
 async function parseCommand(argv: string[]) {
   const program = createStandingPRCommand();
-  // Prevent commander from calling process.exit
   program.exitOverride();
-  // Use { from: 'user' } with argv-only (no node/script prefix)
   await program.parseAsync(argv, { from: 'user' });
   return program;
 }
@@ -21,29 +26,64 @@ describe('createStandingPRCommand', () => {
     expect(cmd.name()).toBe('standing-pr');
   });
 
-  it('should have update and publish subcommands', () => {
+  it('should have update, publish, resolve and merge subcommands', () => {
     const cmd = createStandingPRCommand();
     const names = cmd.commands.map((c) => c.name());
     expect(names).toContain('update');
+    expect(names).toContain('resolve');
     expect(names).toContain('publish');
+    expect(names).toContain('merge');
+  });
+
+  it('should report merge as unchanged when there is no open standing PR', async () => {
+    const { runStandingPRMerge } = await import('../../src/standing-pr/standing-pr.js');
+    vi.mocked(runStandingPRMerge).mockResolvedValueOnce(null);
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await parseCommand(['merge', '--project-dir', projectDir, '--json']);
+      const envelope = JSON.parse(logSpy.mock.calls[0]?.[0] as string);
+      expect(envelope).toMatchObject({ status: 'success', changed: false, data: null });
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it('should call runStandingPRMerge for merge subcommand', async () => {
+    const { runStandingPRMerge } = await import('../../src/standing-pr/standing-pr.js');
+    await parseCommand(['merge', '--project-dir', projectDir]);
+    expect(runStandingPRMerge).toHaveBeenLastCalledWith(expect.objectContaining({ projectDir }));
   });
 
   it('should call runStandingPRUpdate for update subcommand', async () => {
     const { runStandingPRUpdate } = await import('../../src/standing-pr/standing-pr.js');
-    await parseCommand(['update', '--project-dir', '/test']);
-    expect(runStandingPRUpdate).toHaveBeenCalledWith(expect.objectContaining({ projectDir: '/test' }));
+    await parseCommand(['update', '--project-dir', projectDir]);
+    expect(runStandingPRUpdate).toHaveBeenCalledWith(expect.objectContaining({ projectDir }));
   });
 
   it('should call runStandingPRPublish for publish subcommand', async () => {
     const { runStandingPRPublish } = await import('../../src/standing-pr/standing-pr.js');
-    await parseCommand(['publish', '--project-dir', '/test']);
-    expect(runStandingPRPublish).toHaveBeenCalledWith(expect.objectContaining({ projectDir: '/test' }), undefined);
+    await parseCommand(['publish', '--project-dir', projectDir]);
+    expect(runStandingPRPublish).toHaveBeenCalledWith(expect.objectContaining({ projectDir }), undefined);
   });
 
   it('should pass --pr through to runStandingPRPublish as a number', async () => {
     const { runStandingPRPublish } = await import('../../src/standing-pr/standing-pr.js');
-    await parseCommand(['publish', '--project-dir', '/test', '--pr', '189']);
-    expect(runStandingPRPublish).toHaveBeenCalledWith(expect.objectContaining({ projectDir: '/test' }), 189);
+    await parseCommand(['publish', '--project-dir', projectDir, '--pr', '189']);
+    expect(runStandingPRPublish).toHaveBeenCalledWith(expect.objectContaining({ projectDir }), 189);
+  });
+
+  it('should print the resolved standing release as JSON for resolve', async () => {
+    const { resolveStandingRelease } = await import('../../src/standing-pr/standing-pr.js');
+    vi.mocked(resolveStandingRelease).mockResolvedValueOnce({ pr: 189, mergeSha: 'abc123' });
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await parseCommand(['resolve', '--project-dir', projectDir, '--json', '--pr', '189']);
+      expect(resolveStandingRelease).toHaveBeenLastCalledWith(expect.objectContaining({ projectDir }), 189);
+      const envelope = JSON.parse(logSpy.mock.calls[0]?.[0] as string);
+      expect(envelope).toMatchObject({ status: 'success', data: { pr: 189, mergeSha: 'abc123' } });
+    } finally {
+      logSpy.mockRestore();
+    }
   });
 
   it('should reject --pr values with trailing non-digit characters', async () => {
@@ -54,8 +94,8 @@ describe('createStandingPRCommand', () => {
     }) as never);
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
-      // Exits with INPUT_ERROR (3), not the general error code.
-      await expect(parseCommand(['publish', '--project-dir', '/test', '--pr', '123abc'])).rejects.toThrow(
+      // 3 = INPUT_ERROR, not the general error code.
+      await expect(parseCommand(['publish', '--project-dir', projectDir, '--pr', '123abc'])).rejects.toThrow(
         /process\.exit\(3\)/,
       );
       expect(runStandingPRPublish).not.toHaveBeenCalled();
@@ -75,7 +115,7 @@ describe('createStandingPRCommand', () => {
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
-      await expect(parseCommand(['publish', '--project-dir', '/test', '--json', '--pr', 'abc'])).rejects.toThrow(
+      await expect(parseCommand(['publish', '--project-dir', projectDir, '--json', '--pr', 'abc'])).rejects.toThrow(
         /process\.exit\(3\)/,
       );
       const envelope = JSON.parse(logSpy.mock.calls[0]?.[0] as string);
@@ -89,7 +129,7 @@ describe('createStandingPRCommand', () => {
   });
 
   // The manifest's versionOutput.updates is populated on every publish run, so it can't distinguish a
-  // real publish from an idempotent re-run — `changed` has to come from the publish effects.
+  // real publish from an idempotent re-run - `changed` has to come from the publish effects.
   describe('publish changed reporting', () => {
     const manifestVersionOutput = {
       dryRun: false,
@@ -108,7 +148,7 @@ describe('createStandingPRCommand', () => {
       } as never);
       const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
       try {
-        await parseCommand(['publish', '--project-dir', '/test', '--json', '--pr', '189']);
+        await parseCommand(['publish', '--project-dir', projectDir, '--json', '--pr', '189']);
         return JSON.parse(logSpy.mock.calls[0]?.[0] as string);
       } finally {
         logSpy.mockRestore();
@@ -133,7 +173,7 @@ describe('createStandingPRCommand', () => {
     it('should report changed:false when every version was already published', async () => {
       const envelope = await publishEnvelope({
         dryRun: false,
-        // Tags pushed and the GitHub release "succeeded" (it already existed) — neither is a change.
+        // Tags pushed and the GitHub release "succeeded" (it already existed) - neither is a change.
         git: { committed: false, tags: ['v2.0.0'], pushed: true },
         npm: [{ ...npmResult, skipped: true, alreadyPublished: true }],
         cargo: [],
@@ -144,9 +184,40 @@ describe('createStandingPRCommand', () => {
       });
       expect(envelope.status).toBe('success');
       expect(envelope.changed).toBe(false);
-      // The manifest payload still rides along untouched — the envelope wraps, never replaces.
       expect(envelope.data.versionOutput.updates).toHaveLength(1);
     });
+  });
+
+  it('should keep a publish PipelineError partial output in the json envelope', async () => {
+    const { runStandingPRPublish } = await import('../../src/standing-pr/standing-pr.js');
+    const partialOutput = {
+      dryRun: false,
+      git: { committed: false, tags: ['v2.0.0'], pushed: false },
+      npm: [{ packageName: '@acme/widget', version: '2.0.0', registry: 'npm', success: true, skipped: false }],
+      cargo: [],
+      pub: [],
+      verification: [],
+      githubReleases: [],
+      publishSucceeded: false,
+    } as PublishOutput;
+    vi.mocked(runStandingPRPublish).mockRejectedValueOnce(
+      new PipelineError('push rejected', 'git-push', partialOutput),
+    );
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await parseCommand(['publish', '--project-dir', projectDir, '--json', '--pr', '189']);
+      const envelope = JSON.parse(logSpy.mock.calls[0]?.[0] as string);
+      expect(envelope.status).toBe('error');
+      expect(envelope.changed).toBe(true);
+      expect(envelope.data).toEqual(partialOutput);
+      expect(envelope.errors[0].message).toContain('git-push');
+    } finally {
+      exitSpy.mockRestore();
+      logSpy.mockRestore();
+      errSpy.mockRestore();
+    }
   });
 
   it('should pass --verbose, --quiet, --json flags through', async () => {
@@ -179,5 +250,11 @@ describe('createStandingPRCommand', () => {
     const { runStandingPRUpdate } = await import('../../src/standing-pr/standing-pr.js');
     await parseCommand(['update']);
     expect(runStandingPRUpdate).toHaveBeenCalledWith(expect.objectContaining({ reconcile: false }));
+  });
+
+  it('should pass --ack through as ack: true', async () => {
+    const { runStandingPRUpdate } = await import('../../src/standing-pr/standing-pr.js');
+    await parseCommand(['update', '--ack']);
+    expect(runStandingPRUpdate).toHaveBeenCalledWith(expect.objectContaining({ ack: true }));
   });
 });

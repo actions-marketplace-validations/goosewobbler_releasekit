@@ -1,6 +1,6 @@
 # LLM-Enhanced Release Notes
 
-The LLM pipeline transforms raw conventional commit entries into polished, user-readable release notes. It can rewrite entry descriptions for clarity, group them into semantic categories, generate scannable `leadIn` phrases for notable features, automatically route breaking changes, and produce full prose release notes suitable for a GitHub release body. See [LLM providers](./llm-providers.md) for provider setup and authentication.
+The LLM pipeline transforms raw conventional commit entries into polished, user-readable release notes. It can rewrite entry descriptions for clarity, group them into semantic categories, generate scannable `leadIn` phrases for notable features, and produce full prose release notes suitable for a GitHub release body. See [LLM providers](./llm-providers.md) for provider setup and authentication.
 
 ---
 
@@ -28,19 +28,22 @@ Add an `llm` block under `notes.releaseNotes` in `releasekit.config.json`:
 
 ## What the LLM changes
 
-Without LLM, the built-in renderer groups entries by their conventional commit type:
+Without LLM, the built-in renderer groups entries by their conventional commit type, breaking changes first:
 
 ```markdown
 ## [2.0.0] - 2026-01-15
 
-### Changed
+### Breaking
+
 - rename connect() to initialize() across public API
 
 ### Added
-- add triggerDeeplink() for deep link testing
-- add mock IPC handler support
+
+- **ipc**: add triggerDeeplink() for deep link testing
+- **ipc**: add mock IPC handler support
 
 ### Fixed
+
 - null pointer in renderer process memory management
 ```
 
@@ -50,18 +53,22 @@ With `enhance + categorize` enabled, the same commits produce:
 ## [2.0.0] - 2026-01-15
 
 ### Breaking
-- **BREAKING** **API rename**: Rename connect() to initialize()
+
+- **API rename**: Rename connect() to initialize()
 
 ### New
-**ipc**:
+
 - **Deeplink testing**: Add deep link support via triggerDeeplink()
-- Add mock IPC support
+- **ipc**: Add mock IPC support
 
 ### Fixed
+
 - Resolve memory leak in renderer process
 ```
 
-The LLM rewrites descriptions, groups by user intent instead of commit type, generates scannable `leadIn` phrases for notable entries, and routes breaking changes to a dedicated section.
+The LLM rewrites descriptions, groups by user intent instead of commit type, and generates scannable `leadIn` phrases for notable entries.
+
+This applies to release notes only: GitHub release bodies, per-version notes files and the standing PR's notes region. `CHANGELOG.md` always keeps the commit-type form.
 
 ---
 
@@ -72,36 +79,36 @@ Four tasks are available. Any combination can be enabled simultaneously.
 | Task | What it does | Output location |
 |------|-------------|-----------------|
 | `enhance` | Rewrites entry descriptions to be clear and user-facing | `entries[].description` (replaced in-place) |
-| `categorize` | Groups entries into semantic categories | `enhanced.categories` in template context |
+| `categorize` | Groups entries into semantic categories | `sections` in template context |
 | `summarize` | Generates a 2–3 sentence release summary | `enhanced.summary` in template context |
-| `releaseNotes` | Writes full prose markdown release notes | `enhanced.releaseNotes` / pipeline result |
+| `releaseNotes` | Writes full prose markdown release notes | GitHub release body, and `enhanced.releaseNotes` in template context |
 
-**Recommended starting point:** Enable `enhance` and `categorize` together. This is the most impactful combination — rewriting and grouping both happen in a single LLM call, and it also unlocks `leadIn` phrases, scope grouping, and breaking change re-routing in the built-in renderer. Add `summarize` or `releaseNotes` when you want prose output for GitHub releases.
-
-> **Efficiency tip:** When both `enhance` and `categorize` are enabled, the pipeline makes a **single combined LLM call** (`enhanceAndCategorize`) instead of two sequential calls. This combined path also produces `leadIn` phrases and scope assignments, which are not available when running `enhance` alone.
+**Recommended starting point:** Enable `enhance` and `categorize` together. They then share [one LLM call](#combined-enhance--categorize) per batch of 30 entries, which also produces `leadIn` phrases. Add `summarize` or `releaseNotes` when you want prose output for GitHub releases.
 
 ---
 
 ## Task: `enhance`
 
-Rewrites each changelog entry description to be clear, concise, and user-focused.
+Rewrites each entry description to be clear, concise, and user-focused.
 
 **Input:** `"fix: npe in auth middleware when token is null"`
 **Output:** `"Fix crash during authentication when no token is provided"`
 
-Entries are processed in parallel. Control the batch size with `concurrency` (default: `5`):
+Each entry is its own request. `concurrency` (default: `5`) sets how many run at once, and also how many packages are processed at once, so a monorepo can reach `concurrency` × `concurrency` requests. Lower it if your provider rate-limits you:
 
 ```json
 { "concurrency": 3 }
 ```
 
-> **Note:** `leadIn` phrases, scope assignments, and breaking flags are only generated when `enhance` is combined with `categorize` (the combined `enhanceAndCategorize` path). Running `enhance` alone rewrites descriptions only — see [Combined enhance + categorize](#combined-enhance--categorize).
+It also rewrites [bundled release notes](./monorepo.md#bundled-release-notes), which stay grouped by type even with `categorize` on.
+
+> **Note:** `enhance` alone rewrites descriptions only. Scopes come from `categorize`.
 
 ---
 
 ## Task: `categorize`
 
-Groups entries into user-friendly categories. The result populates `enhanced.categories` in the template context and drives the built-in markdown renderer's section layout.
+Groups entries into user-friendly categories. The result populates `sections` in the release-notes template context and drives the section layout of the built-in release notes.
 
 ### Default categories
 
@@ -109,13 +116,12 @@ When `categories` is not configured, the following defaults are used:
 
 | Name | Description |
 |------|-------------|
-| `Breaking` | Breaking changes that require user action to upgrade |
 | `New` | New features and capabilities |
 | `Changed` | Changes to existing functionality |
 | `Fixed` | Bug fixes |
 | `Developer` | Internal changes: CI, tooling, dependencies, refactoring |
 
-The LLM is constrained to these exact names. If the model returns an invalid category, the pipeline sends a follow-up message pointing out the error and asking it to revise — this is called a corrective retry. If all retries are exhausted, all entries are placed in a single `"General"` fallback category.
+The LLM is constrained to these exact names. If the model returns an invalid category, the pipeline sends a follow-up message pointing out the error and asking it to revise — this is called a corrective retry. If every attempt fails, the entries in that request go under `"General"`: a batch of up to 30 in the combined call, or the whole version with `categorize` alone.
 
 ### Custom categories
 
@@ -140,6 +146,26 @@ Each category object:
 | `description` | yes | Hint sent to the LLM to guide grouping |
 | `scopes` | no | Scope values that always map to this category |
 
+### Combining dependency updates
+
+A release can collect many small dependency updates. Within each category, these are merged into one entry by default, so six `Updated …` lines become one:
+
+```markdown
+- **Dependencies**: Updated Electron, Biome, ESLint and Vitest (PRs [#982](…), [#1059](…), [#1187](…))
+```
+
+An entry counts as a dependency update when its commit type is `chore`, `build` or `ci`, and either its scope is `deps`, `dependencies`, `dependency` or `deps-dev` or its PR comes from the `dependabot` or `renovate` account. A `fix` counts only when it comes from one of those accounts, so a person's `fix(deps)` security patch stays on its own line, and so does an update that Renovate marks `[SECURITY]`. Dependabot doesn't mark its security updates, so those are merged. An entry the model gave a lead-in stays separate too. The PR check needs [`llm.context.pullRequests`](#pr-body-context-contextpullrequests) and a conventional commit subject.
+
+The merged entry takes the first one's place, is labelled with a scope only if all the updates share it, and keeps every entry's PR, closed issues and contributor thanks, but not a `#123` mentioned in its text. Each merge makes one more LLM call, which follows `style`. If it fails, the category's updates stay on their own lines. Breaking entries and changelogs aren't merged. It works on the categories the `categorize` task produces, so it does nothing with `enhance` alone, and a custom template that loops over `entries` instead of `sections` still lists every update.
+
+Dependency updates in a primary's [bundled sections](./monorepo.md#bundled-release-notes) move to its own entries first, so they're merged too, and a section left empty is dropped. Breaking updates stay in their section, and so do those recognised only by their Dependabot or Renovate author. With the `releaseNotes` task on, none of them move, because its prose replaces the primary's own entries.
+
+Set `combineDependencies` to `false` to keep every update on its own line:
+
+```json
+{ "notes": { "releaseNotes": { "llm": { "combineDependencies": false } } } }
+```
+
 ### Category order
 
 Control the render order with `categoryOrder`. Categories not in the list appear after the listed ones. The `Breaking` category always pins first even if omitted.
@@ -156,7 +182,7 @@ Control the render order with `categoryOrder`. Categories not in the list appear
 
 ## Task: `summarize`
 
-Generates a 2–3 sentence summary of the entire release. The result is available as `enhanced.summary` in the template context.
+Generates a 2–3 sentence summary of the entire release. The result is available as `enhanced.summary` in the template context. The built-in renderer prints it above the entries, unless `releaseNotes` prose replaces them.
 
 ```json
 { "tasks": { "summarize": true } }
@@ -166,13 +192,13 @@ Generates a 2–3 sentence summary of the entire release. The result is availabl
 
 ## Task: `releaseNotes`
 
-Generates complete prose markdown release notes for the version — suitable for a GitHub release body. The result is available as `enhanced.releaseNotes` in the pipeline result, and is used automatically when `publish.githubRelease.body` is set to `"releaseNotes"`.
+Generates complete prose markdown release notes for the version — suitable for a GitHub release body. It becomes the GitHub release body unless `publish.githubRelease.body` is `"changelog"`, `"generated"` or `"none"`.
 
 ```json
 { "tasks": { "releaseNotes": true } }
 ```
 
-No `mode` or `file` is required for this task — the generated text is passed through the pipeline even without file output.
+No `file` is needed for this task: the text reaches the GitHub release without it.
 
 ---
 
@@ -183,18 +209,16 @@ When both `enhance: true` and `categorize: true` are set, the pipeline runs a si
 - Rewritten `description` for each entry
 - Assigned `category`
 - Assigned `scope` (or `null`)
-- `breaking` flag (or `null`)
 - `leadIn` phrase (or `null`)
 
-This is more efficient than two sequential calls and produces richer output. Use the `enhanceAndCategorize` key in `prompts.instructions` to customise this combined call — the standalone `enhance` key applies only when `categorize` is disabled:
+Use the `enhanceAndCategorize` key in `prompts.instructions` to customise this combined call:
 
 ```json
 {
   "llm": {
     "prompts": {
       "instructions": {
-        "enhanceAndCategorize": "Prefer 'New' over 'Changed' for purely additive changes.",
-        "enhance": "This applies only when categorize is disabled."
+        "enhanceAndCategorize": "Prefer 'New' over 'Changed' for purely additive changes."
       }
     }
   }
@@ -205,13 +229,11 @@ This is more efficient than two sequential calls and produces richer output. Use
 
 ## Breaking change handling
 
-Any entry where `breaking: true` is set — whether from the source input or flagged by the LLM during enhancement — is automatically moved to a `Breaking` category by the built-in markdown renderer at render time, regardless of which category the LLM assigned it to. If no `Breaking` category exists, one is created and prepended before all other categories.
+Any entry with `breaking: true`, which only its commit can set, is moved to a `Breaking` category by the built-in markdown renderer at render time, regardless of which category the LLM assigned it to. The model is never offered `Breaking` as a category, even if `categories` lists it. The `Breaking` category comes first unless `categoryOrder` places it.
 
-This happens in the renderer, not during the LLM call, so custom templates receive the raw data and must implement breaking-change handling themselves if needed.
+Templates get the same grouping in [`sections`](templates.md#sections).
 
-Rendered format:
-- With `leadIn`: `- **BREAKING** **API rename**: Rename connect() to initialize()`
-- Without `leadIn`: `- **BREAKING** Rename connect() to initialize()`
+The section marks an entry as breaking, so its line has no prefix: `- **API rename**: Rename connect() to initialize()`.
 
 ---
 
@@ -219,31 +241,13 @@ Rendered format:
 
 When running the combined `enhanceAndCategorize` task, the LLM generates a `leadIn` phrase for notable entries — a short noun phrase (e.g. `"Streaming API"`, `"Deeplink testing"`) that makes the entry scannable at a glance.
 
-The LLM sets `leadIn` only for entries that introduce a named API, feature, or concept. Routine fixes, dependency bumps, and internal refactors receive `null` and render without a prefix.
+The LLM sets `leadIn` only for entries that introduce a named API, feature, or concept. Routine fixes, dependency bumps, and internal refactors receive `null` and render with just their scope, if any.
 
 Rendered format:
 - With `leadIn`: `- **Deeplink testing**: Add deep link support via triggerDeeplink()`
-- Without `leadIn`: `- Add mock IPC support`
-- With `leadIn` + `breaking`: `- **BREAKING** **API rename**: Rename connect() to initialize()`
+- Without `leadIn`: `- **ipc**: Add mock IPC support`, or `- Add mock IPC support` with no scope
 
 The `leadIn` value is available in templates as `entry.leadIn` (may be `undefined`).
-
----
-
-## Scope grouping
-
-When the built-in markdown renderer encounters a category where **two or more entries share the same scope**, it groups them under a bold scope header instead of repeating the scope on each bullet:
-
-```markdown
-### New
-**ipc**:
-- **Deeplink testing**: Add deep link support via triggerDeeplink()
-- Add mock IPC support
-```
-
-A scope that appears on only one entry renders inline: `- **scope**: description`. Entries with no scope render as plain bullets.
-
-Scope is assigned by the LLM (or inherited from the source commit). Control what scopes are valid with the `scopes` config.
 
 ---
 
@@ -272,15 +276,15 @@ Controls how the LLM assigns scopes to entries.
 }
 ```
 
-Invalid scopes trigger a corrective retry — the LLM is told which scopes are valid and asked to revise its response. After all retry attempts are exhausted, the invalid scope is cleared rather than causing a failure.
+A scope that isn't allowed doesn't trigger another request. `rules.invalidScopeAction` decides what happens to it: `"remove"` (the default) clears it, `"keep"` leaves it, and `"fallback"` replaces it with `rules.fallbackScope`.
 
 ---
 
 ## PR body context (`context.pullRequests`)
 
-When `context.pullRequests` is `true` (the default), the pipeline fetches the body of each linked pull request from GitHub and includes it in the LLM prompt. This gives the LLM additional context — PR descriptions, linked issues, migration notes — for writing accurate enhanced entries.
+When `context.pullRequests` is `true` (the default), the pipeline fetches the body of each entry's own pull request (the `(#N)` on a squash-merge subject) and includes it in the LLM prompt. This gives the LLM additional context — PR descriptions, linked issues, migration notes — for writing accurate enhanced entries.
 
-Requires `GITHUB_TOKEN` or `GH_TOKEN`. If no token is available, PR fetching is silently skipped and a warning is logged.
+Requires `GITHUB_TOKEN` or `GH_TOKEN`. Without a token, a warning is logged and the entries go to the LLM without their PR bodies.
 
 Set to `false` to disable:
 
@@ -292,19 +296,19 @@ Set to `false` to disable:
 
 ## Few-shot examples (`examples`)
 
-The pipeline fetches up to `examples` (default: `3`) past GitHub releases and includes them in the LLM prompt as style references. The LLM uses the format and tone of prior releases to make new output consistent with your project's history.
+The pipeline fetches up to `examples` (default: `3`) past GitHub releases and includes them as style references in the combined enhance and categorize prompt and the `releaseNotes` prompt. The LLM uses the format and tone of prior releases to make new output consistent with your project's history.
 
 ```json
 { "examples": 5 }
 ```
 
-Allowable range: `0`–`5`. Set to `0` to disable. Requires `GITHUB_TOKEN` or `GH_TOKEN` and a valid `repoUrl` in the input. Fetching is skipped silently if neither is available.
+Allowable range: `0`–`5`. Set to `0` to disable. Requires `GITHUB_TOKEN` or `GH_TOKEN` and a valid `repoUrl` in the input. Without either, no examples are used.
 
 ---
 
 ## Writing style (`style`)
 
-The `style` string is appended to every LLM prompt as a style instruction. Default:
+`style` sets the writing style for `enhance`, alone or combined with `categorize`, and for [merged dependency updates](#combining-dependency-updates). To steer the other tasks, use [`prompts.instructions`](#prompt-customisation). Default:
 
 ```
 Write in past tense ("Added feature", not "Add feature"). Be concise and user-focused. Lead with the impact, not the implementation detail.
@@ -329,7 +333,7 @@ The built-in renderer can append a links section at the bottom of each release. 
 Two sources of links can be combined:
 
 - **`items`** — static label/URL pairs hardcoded in config
-- **`fromPRBodyMarker`** — scans all linked PR bodies for lines starting with the marker string and extracts markdown links or bare URLs from them
+- **`fromPRBodyMarker`** — scans each entry's own PR body for lines starting with the marker string and extracts markdown links or bare URLs from them
 
 ```json
 {
@@ -351,6 +355,7 @@ Rendered output:
 
 ```markdown
 ### Migration guide
+
 - [v2.0 migration](https://docs.example.com/migrate-v2)
 - [Full guide](https://docs.example.com/full-guide)
 ```
@@ -361,7 +366,7 @@ Links are de-duplicated by URL. Explicit `items` take precedence over discovered
 
 ## Prompt customisation
 
-Override the built-in prompt instructions for any task using `prompts.instructions`. The string is appended to the relevant system prompt.
+Add to the built-in prompt for any task with `prompts.instructions`. The string is appended to that task's system prompt.
 
 ```json
 {
@@ -369,7 +374,7 @@ Override the built-in prompt instructions for any task using `prompts.instructio
     "prompts": {
       "instructions": {
         "enhance": "Write from the perspective of an end user, not a developer.",
-        "enhanceAndCategorize": "Prefer 'New' over 'Changed' for additive changes. Flag any database migrations as breaking.",
+        "enhanceAndCategorize": "Prefer 'New' over 'Changed' for additive changes.",
         "categorize": "When enhance is disabled, this key applies to the standalone categorize call.",
         "summarize": "Write a single sentence, not a paragraph.",
         "releaseNotes": "Start with a one-sentence executive summary, then group changes by theme."
@@ -379,22 +384,22 @@ Override the built-in prompt instructions for any task using `prompts.instructio
 }
 ```
 
-Key clarification: `enhanceAndCategorize` applies when **both** `enhance: true` and `categorize: true` are set (the combined single-call path). The `enhance` key applies only when `categorize` is disabled.
+`enhanceAndCategorize` applies when both tasks are on. `enhance` applies when `categorize` is off, and to bundled release notes.
 
 ---
 
 ## Error handling and fallback
 
-The LLM pipeline is designed to be non-blocking. All failures are handled gracefully:
+A failed LLM step warns and never stops the release, with one exception: a direct release fails before it writes anything if `llm.model` is missing. A standing PR only warns about that too. Rate limits, timeouts, server and network errors are retried (`llm.retry`, 3 attempts by default); other errors, such as a rejected key, aren't:
 
 | Failure | Behaviour |
 |---------|-----------|
-| Provider unreachable, auth error, or unexpected exception | Warning logged; pipeline falls back to non-LLM rendering (type-based grouping) |
-| Categorisation fails after all corrective retries | All entries placed in a single `"General"` category |
-| Individual `enhance` entry fails | Original entry description preserved for that entry |
-| Scope validation fails after all retries | Invalid scope cleared; entry rendered without scope |
+| Provider can't be set up, such as a missing API key | No LLM task runs; entries are grouped by commit type |
+| `categorize` request fails, or its replies don't validate | The request's entries go under `"General"`, unrewritten in the combined call |
+| `enhance` request fails for an entry | That entry keeps its original description |
+| `summarize` or `releaseNotes` request fails | The text is left out; the other tasks' results are kept |
 
-Set `RELEASEKIT_DEBUG=1` for verbose LLM request/response logging.
+Set `RELEASEKIT_DEBUG=1` to print each request's messages. They include PR bodies, so don't leave it on in public CI logs. `--dry-run` still calls the LLM.
 
 ---
 
@@ -439,26 +444,30 @@ Note that `links` is a property of `releaseNotes`, not `llm`.
 ## [2.0.0] - 2026-01-15
 
 ### Breaking
-- **BREAKING** **API rename**: Rename connect() to initialize()
+
+- **API rename**: Rename connect() to initialize()
 
 ### New
-**ipc**:
+
 - **Deeplink testing**: Add deep link support via triggerDeeplink()
-- Add mock IPC support
+- **ipc**: Add mock IPC support
 
 ### Fixed
+
 - Resolve memory leak in renderer process
 
 ### Developer
+
 - Migrate bundler to esbuild 0.20
 
 ### Links
+
 - [v2.0 migration guide](https://docs.example.com/migrate-v2)
 ```
 
 **What happened:**
 - The `refactor!` commit has `breaking: true`, so it was re-routed to `Breaking` regardless of the LLM's original category. The `leadIn` phrase `"API rename"` was generated because it introduces a named API change.
-- The two `feat(ipc)` commits share the `ipc` scope, so they're grouped under a `**ipc**:` header. The first gets a `leadIn` (`"Deeplink testing"`); the second is a routine addition and gets none.
+- The first `feat(ipc)` commit gets a `leadIn` (`"Deeplink testing"`), shown in place of its scope; the second is a routine addition and shows its `ipc` scope.
 - The `fix` commit maps to `Fixed` with no scope or `leadIn` (routine fix).
 - The `chore` commit maps to `Developer` (internal tooling change).
 - The static link from `items` is appended under `### Links`.

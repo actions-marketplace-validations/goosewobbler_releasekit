@@ -37,15 +37,29 @@ function publishOutputFor(npm: PublishResult[]): PublishOutput {
 
 function pipelineErrorFor(versionOutput: VersionOutput): PipelineError {
   const publishOutput = publishOutputFor([
-    { packageName: '@scope/a', version: '0.24.0', registry: 'npm', success: true, skipped: false },
-    { packageName: '@scope/b', version: '0.24.0', registry: 'npm', success: false, skipped: false, reason: 'npm 403' },
+    {
+      packageName: '@scope/a',
+      updatePackageName: '@scope/a',
+      version: '0.24.0',
+      registry: 'npm',
+      success: true,
+      skipped: false,
+    },
+    {
+      packageName: '@scope/b',
+      updatePackageName: '@scope/b',
+      version: '0.24.0',
+      registry: 'npm',
+      success: false,
+      skipped: false,
+      reason: 'npm 403',
+    },
   ]);
   void versionOutput;
   return new PipelineError('Failed to publish to npm: npm 403', 'npm-publish', publishOutput);
 }
 
-/** A forge seeded with existing comments, exposing its recorded create/update writes for assertions. */
-function fakeForgeWith(comments: Array<{ id: number; body: string }> = []) {
+function fakeForgeWith(comments: Array<{ id: number; body: string; user?: { login: string; type: string } }> = []) {
   return createFakeForge({ comments });
 }
 
@@ -100,7 +114,7 @@ describe('postFailureReport', () => {
       expect(written).toContain('1/2 package(s) published');
       fs.unlinkSync(tmp);
     } finally {
-      // Assigning undefined would coerce to the string "undefined" — delete instead.
+      // Assigning undefined would coerce to the string "undefined" - delete instead.
       delete process.env.GITHUB_STEP_SUMMARY;
     }
   });
@@ -122,6 +136,13 @@ describe('resolveFailureReportIfPresent', () => {
     expect(body).toContain('recovered');
   });
 
+  it('should ignore a report a human wrote', async () => {
+    const forge = fakeForgeWith([{ id: 7, body: FAILURE_MARKER, user: { login: 'attacker', type: 'User' } }]);
+    await resolveFailureReportIfPresent(forge, 42, versionOutput);
+    expect(forge.updatedComments).toHaveLength(0);
+    expect(forge.createdComments).toHaveLength(0);
+  });
+
   it('should be a no-op when there is no existing report', async () => {
     const forge = fakeForgeWith([]);
     await resolveFailureReportIfPresent(forge, 42, versionOutput);
@@ -135,9 +156,17 @@ describe('detectUnresolvedFailure', () => {
     const report = renderFailureReport({
       versionOutput,
       publishOutput: publishOutputFor([
-        { packageName: '@scope/a', version: '0.24.0', registry: 'npm', success: true, skipped: false },
+        {
+          packageName: '@scope/a',
+          updatePackageName: '@scope/a',
+          version: '0.24.0',
+          registry: 'npm',
+          success: true,
+          skipped: false,
+        },
         {
           packageName: '@scope/b',
+          updatePackageName: '@scope/b',
           version: '0.24.0',
           registry: 'npm',
           success: false,
@@ -172,8 +201,11 @@ describe('detectUnresolvedFailure env hygiene', () => {
     savedSummary = process.env.GITHUB_STEP_SUMMARY;
   });
   afterEach(() => {
-    if (savedSummary === undefined) delete process.env.GITHUB_STEP_SUMMARY;
-    else process.env.GITHUB_STEP_SUMMARY = savedSummary;
+    if (savedSummary === undefined) {
+      delete process.env.GITHUB_STEP_SUMMARY;
+    } else {
+      process.env.GITHUB_STEP_SUMMARY = savedSummary;
+    }
   });
   it('should act as a placeholder to anchor the env reset hooks', () => {
     expect(true).toBe(true);

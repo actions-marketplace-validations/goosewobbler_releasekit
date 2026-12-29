@@ -1,8 +1,14 @@
-import type { VersionOutput } from '@releasekit/core';
+import * as path from 'node:path';
+import { buildDependencyGraph, type VersionOutput, type VersionPackageUpdate } from '@releasekit/core';
 import { BasePublishError, PipelineError } from '../errors/index.js';
+import { cargoRegistry, cratePathDeps } from '../registry/cargo.js';
+import { npmRegistry, readNpmWorkspaceDeps } from '../registry/npm.js';
+import { pubRegistry } from '../registry/pub.js';
+import type { RegistryId, RegistryTarget } from '../registry/types.js';
+import { createReleaseRepo } from '../release-repo.js';
 import { runCargoPublishStage } from '../stages/cargo-publish.js';
 import { runGitCommitStage } from '../stages/git-commit.js';
-import { preparePushSetup, pushPackageTag, runGitPushStage } from '../stages/git-push.js';
+import { preparePush, pushPackageTag, runGitPushStage } from '../stages/git-push.js';
 import { runGithubReleaseStage } from '../stages/github-release.js';
 import { runNpmPublishStage } from '../stages/npm-publish.js';
 import { runPrepareStage } from '../stages/prepare.js';
@@ -18,6 +24,7 @@ function inferStageName(error: unknown): string {
       CARGO_TOML_ERROR: 'prepare',
       GIT_COMMIT_ERROR: 'git-commit',
       GIT_TAG_ERROR: 'git-commit',
+      GIT_TAG_EXISTS: 'git-commit',
       NPM_PUBLISH_ERROR: 'npm-publish',
       NPM_AUTH_ERROR: 'npm-publish',
       CARGO_PUBLISH_ERROR: 'cargo-publish',
@@ -34,6 +41,91 @@ function inferStageName(error: unknown): string {
   return 'unknown';
 }
 
+type OrderEdge = [before: string, after: string];
+
+/** A configured `publishOrder`, as batch mode applies it: listed targets in order, then the rest. */
+function configuredOrderEdges(
+  targets: Pick<RegistryTarget, 'packageName' | 'updatePackageName'>[],
+  explicitOrder: string[],
+): OrderEdge[] {
+  const listed = explicitOrder.flatMap((name) => targets.filter((t) => t.packageName === name));
+  const edges: OrderEdge[] = [];
+  let previous: string | undefined;
+  for (const target of listed) {
+    if (previous !== undefined) {
+      edges.push([previous, target.updatePackageName]);
+    }
+    previous = target.updatePackageName;
+  }
+  const last = previous;
+  if (last !== undefined) {
+    for (const target of targets.filter((t) => !listed.includes(t))) {
+      edges.push([last, target.updatePackageName]);
+    }
+  }
+  return edges;
+}
+
+/**
+ * Per-package mode hands each stage one update, so no registry can order its targets. Order the updates by every
+ * selected registry's constraints at once, since a hybrid update publishes to several registries in one step. Only
+ * real dependencies and configured `publishOrder`s constrain: an arbitrary order would contradict another registry's.
+ */
+async function orderPerPackageUpdates(ctx: PipelineContext): Promise<VersionPackageUpdate[]> {
+  const { config, cliOptions, input, cwd } = ctx;
+  const selected = (id: RegistryId): boolean => cliOptions.registry === 'all' || cliOptions.registry === id;
+  const edges: OrderEdge[] = [];
+
+  if (selected('npm') && npmRegistry.isEnabled(config)) {
+    const npmUpdates = input.updates.filter((u) => u.filePath.endsWith('package.json'));
+    if (config.npm.publishOrder.length > 0) {
+      const targets = npmUpdates.map((u) => ({ packageName: u.packageName, updatePackageName: u.packageName }));
+      edges.push(...configuredOrderEdges(targets, config.npm.publishOrder));
+    } else {
+      for (const u of npmUpdates) {
+        for (const dep of readNpmWorkspaceDeps(path.resolve(cwd, u.filePath))) {
+          edges.push([dep, u.packageName]);
+        }
+      }
+    }
+  }
+
+  if (selected('cargo') && cargoRegistry.isEnabled(config)) {
+    const crates = await cargoRegistry.discover(ctx);
+    if (config.cargo.publishOrder.length > 0) {
+      edges.push(...configuredOrderEdges(crates, config.cargo.publishOrder));
+    } else {
+      const updateOf = new Map(crates.map((c) => [c.packageName, c.updatePackageName]));
+      for (const [crate, deps] of cratePathDeps(crates)) {
+        for (const dep of deps) {
+          edges.push([updateOf.get(dep) ?? dep, updateOf.get(crate) ?? crate]);
+        }
+      }
+    }
+  }
+
+  if (selected('pub') && pubRegistry.isEnabled(config) && config.pub.publishOrder.length > 0) {
+    edges.push(...configuredOrderEdges(await pubRegistry.discover(ctx), config.pub.publishOrder));
+  }
+
+  const graph = buildDependencyGraph(
+    input.updates.map((u) => ({
+      name: u.packageName,
+      dir: path.dirname(path.resolve(cwd, u.filePath)),
+      // topologicalOrder reads only deps.
+      ecosystem: 'npm',
+      deps: edges.filter(([, after]) => after === u.packageName).map(([before]) => before),
+    })),
+  );
+  const rank = new Map(graph.topologicalOrder(input.updates.map((u) => u.packageName)).map((name, i) => [name, i]));
+  return [...input.updates].sort((a, b) => (rank.get(a.packageName) ?? 0) - (rank.get(b.packageName) ?? 0));
+}
+
+function mergeFiles(...lists: Array<string[] | undefined>): string[] | undefined {
+  const files = [...new Set(lists.flatMap((list) => list ?? []))];
+  return files.length > 0 ? files : undefined;
+}
+
 export async function runPipeline(
   input: VersionOutput,
   config: PublishConfig,
@@ -47,7 +139,9 @@ export async function runPipeline(
     packageManager: detectPackageManager(cwd),
     cwd,
     releaseNotes: options.releaseNotes,
-    additionalFiles: options.additionalFiles,
+    additionalFiles: mergeFiles(options.additionalFiles, input.additionalFiles),
+    rateLimitBudget: { remaining: config.maxRateLimitWait },
+    repo: createReleaseRepo({ gitConfig: config.git, cwd, dryRun: options.dryRun }),
     output: {
       dryRun: options.dryRun,
       git: { committed: false, tags: [], pushed: false },
@@ -60,36 +154,20 @@ export async function runPipeline(
     },
   };
 
-  // Per-package mode: when every package has its own tag (async or sync+packageSpecificTags),
-  // push each tag immediately after that package publishes rather than all at the end.
-  // In sync mode with a single shared tag no update carries a tag, so batch mode is used.
+  // Per-package mode (async, or sync & packageSpecificTags): push each tag right after its package publishes.
+  // A single shared sync tag isn't carried on any update, so that falls to batch mode.
   const perPackageMode = input.updates.some((u) => !!u.tag);
 
   try {
-    // Stage 2: Prepare (copy files, update Cargo.toml)
     await runPrepareStage(ctx);
 
-    // Stage 3: Git commit + tag
-    // When skipGitCommit is set, the caller already created the commit and tags.
-    // Pre-populate the output so push and github-release stages work. Both consumer-facing
-    // tags and baseline tags need to be pushed; the github-release stage filters back down
-    // to consumer tags via `ctx.input.tags`.
-    if (options.skipGitCommit && !options.skipGit) {
-      // The caller already created the release commit AND it is already on the remote: the
-      // standing-PR squash merge landed it on the target branch before this publish ran. This
-      // runner has no local commit to contribute, so `committed` stays false and the push stage
-      // skips the branch push — only the tags need pushing. Pushing the branch here is at best a
-      // no-op and at worst races a concurrent push to the branch (e.g. a direct edit on GitHub),
-      // whose rejected `git push` would strand the tags and GitHub release behind it.
-      ctx.output.git.tags = [...input.tags, ...(input.baselineTags ?? [])];
-    } else if (!options.skipGit) {
+    if (!options.skipGit) {
       await runGitCommitStage(ctx);
     }
 
-    // Stage 4+5: Registry publishing
     if (!options.skipPublish) {
       if (!perPackageMode) {
-        // Batch mode: publish all, verify all, push all at the end (existing behavior).
+        // Batch mode: publish all, verify all, push all at the end.
         if (options.registry === 'all' || options.registry === 'npm') {
           await runNpmPublishStage(ctx);
         }
@@ -100,18 +178,18 @@ export async function runPipeline(
           await runPubPublishStage(ctx);
         }
       } else if (!options.skipPublish) {
-        // Per-package mode: for each update, publish → verify → push its tag.
-        // Uses a single-update context so existing stage logic is fully reused.
-        // Prepare push setup once to avoid redundant method detection and branch resolution per package.
-        const pushSetup = !options.skipGit ? await preparePushSetup(ctx) : null;
+        if (!options.skipGit) {
+          await preparePush(ctx);
+        }
 
-        for (const update of input.updates) {
+        for (const update of await orderPerPackageUpdates(ctx)) {
           const singleCtx: PipelineContext = {
             ...ctx,
             input: { ...ctx.input, updates: [update] },
+            releaseUpdates: ctx.input.updates,
             output: {
               dryRun: ctx.output.dryRun,
-              git: ctx.output.git, // shared so pushPackageTag accumulates into ctx.output.git
+              git: ctx.output.git, // shared so pushPackageTag's push state reaches ctx.output.git
               npm: [],
               cargo: [],
               pub: [],
@@ -121,61 +199,61 @@ export async function runPipeline(
             },
           };
 
-          if (options.registry === 'all' || options.registry === 'npm') {
-            await runNpmPublishStage(singleCtx);
+          try {
+            if (options.registry === 'all' || options.registry === 'npm') {
+              await runNpmPublishStage(singleCtx);
+            }
+            if (options.registry === 'all' || options.registry === 'cargo') {
+              await runCargoPublishStage(singleCtx);
+            }
+            if (options.registry === 'all' || options.registry === 'pub') {
+              await runPubPublishStage(singleCtx);
+            }
+            if (!options.skipVerification) {
+              await runVerifyStage(singleCtx);
+            }
+          } finally {
+            // A stage records its failed result before it throws.
             ctx.output.npm.push(...singleCtx.output.npm);
-          }
-          if (options.registry === 'all' || options.registry === 'cargo') {
-            await runCargoPublishStage(singleCtx);
             ctx.output.cargo.push(...singleCtx.output.cargo);
-          }
-          if (options.registry === 'all' || options.registry === 'pub') {
-            await runPubPublishStage(singleCtx);
             ctx.output.pub.push(...singleCtx.output.pub);
-          }
-
-          if (!options.skipVerification) {
-            await runVerifyStage(singleCtx);
             ctx.output.verification.push(...singleCtx.output.verification);
           }
 
-          // Compute publish success for this package before pushing its tag
           singleCtx.output.publishSucceeded =
             singleCtx.output.npm.every((r) => r.success) &&
             singleCtx.output.cargo.every((r) => r.success) &&
             singleCtx.output.pub.every((r) => r.success);
 
-          // Push tag after publish/verify — only push if publish succeeded (commit is ready regardless).
+          // Tag only after a clean publish.
           if (!options.skipGit && update.tag && singleCtx.output.publishSucceeded) {
-            await pushPackageTag(update.tag, ctx, pushSetup || undefined);
+            await pushPackageTag(update.tag, ctx);
           }
         }
       }
 
-      // Stages throw on first failure (fail-fast), so reaching here means all packages succeeded.
-      // Only relevant for batch mode; per-package mode sets publishSucceeded per-loop but doesn't accumulate.
       if (!perPackageMode) {
         ctx.output.publishSucceeded =
           ctx.output.npm.every((r) => r.success) &&
           ctx.output.cargo.every((r) => r.success) &&
           ctx.output.pub.every((r) => r.success);
       } else {
-        // In per-package mode every singleCtx succeeded (stages throw on failure), so the overall run succeeded.
+        // Stages throw on failure, so reaching here means every package published.
         ctx.output.publishSucceeded = true;
       }
     }
 
-    // Stage 6: Verification (batch mode only — per-package mode verified inline above)
+    // Per-package mode verified inline above.
     if (!options.skipVerification && !options.skipPublish && !perPackageMode) {
       await runVerifyStage(ctx);
     }
 
-    // Stage 7: Git push (batch mode only — per-package mode pushed inline above)
-    if (!options.skipGit && !perPackageMode && (options.skipPublish || ctx.output.publishSucceeded)) {
+    // In per-package mode, pushes whatever wasn't pushed inline above.
+    if (!options.skipGit && (options.skipPublish || ctx.output.publishSucceeded)) {
       await runGitPushStage(ctx);
     }
 
-    // Stage 8: GitHub release — only if the push stage confirmed the tag landed on GitHub.
+    // Only once the push stage confirmed the tags landed on GitHub.
     if (!options.skipGithubRelease && ctx.output.git.pushed) {
       await runGithubReleaseStage(ctx);
     }

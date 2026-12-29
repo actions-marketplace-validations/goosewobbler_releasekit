@@ -3,7 +3,6 @@ import { describe, expect, it, vi } from 'vitest';
 import { forgeErrorStatus } from '../../src/errors.js';
 import { createGitHubForge, GitHubForge } from '../../src/github.js';
 
-/** A hand-built Octokit stand-in exposing only the surface GitHubForge touches. */
 function makeOctokit() {
   const fns = {
     listPullRequestsAssociatedWithCommit: vi.fn(),
@@ -23,11 +22,12 @@ function makeOctokit() {
     issuesCreate: vi.fn(),
     issuesUpdate: vi.fn().mockResolvedValue({}),
     issuesListForRepo: vi.fn(),
-    createComment: vi.fn().mockResolvedValue({}),
-    updateComment: vi.fn().mockResolvedValue({}),
+    createComment: vi.fn().mockResolvedValue({ data: { id: 1, body: 'b', user: null } }),
+    updateComment: vi.fn().mockResolvedValue({ data: { id: 1, body: 'b', user: null } }),
     createLabel: vi.fn().mockResolvedValue({}),
     setLabels: vi.fn().mockResolvedValue({}),
     iterator: vi.fn(),
+    graphql: vi.fn(),
   };
   const octokit = {
     rest: {
@@ -59,20 +59,24 @@ function makeOctokit() {
         updateComment: fns.updateComment,
         listComments: { __ref: 'listComments' },
         listLabelsForRepo: { __ref: 'listLabelsForRepo' },
+        listEvents: { __ref: 'listEvents' },
         createLabel: fns.createLabel,
         setLabels: fns.setLabels,
       },
     },
     paginate: { iterator: fns.iterator },
+    graphql: fns.graphql,
   } as unknown as Octokit;
   return { octokit, fns };
 }
 
-/** Build an async-iterable matching octokit.paginate.iterator's contract over the given pages. */
+/** Mimics octokit.paginate.iterator over the given pages. */
 function pages<T>(...batches: T[][]) {
   return {
     async *[Symbol.asyncIterator]() {
-      for (const data of batches) yield { data };
+      for (const data of batches) {
+        yield { data };
+      }
     },
   };
 }
@@ -140,10 +144,17 @@ describe('GitHubForge', () => {
     it('should map the open PR, drop empty label names, and query the head branch', async () => {
       const { octokit, fns } = makeOctokit();
       fns.pullsList.mockResolvedValue({
-        data: [{ number: 5, html_url: 'u', labels: ['a', { name: 'b' }, { name: '' }, { name: null }] }],
+        data: [
+          { number: 5, html_url: 'u', node_id: 'PR_n', labels: ['a', { name: 'b' }, { name: '' }, { name: null }] },
+        ],
       });
       const forge = new GitHubForge(octokit, 'o', 'r');
-      expect(await forge.findStandingPR('release/next')).toEqual({ number: 5, url: 'u', labels: ['a', 'b'] });
+      expect(await forge.findStandingPR('release/next')).toEqual({
+        number: 5,
+        url: 'u',
+        labels: ['a', 'b'],
+        nodeId: 'PR_n',
+      });
       expect(fns.pullsList).toHaveBeenCalledWith(
         expect.objectContaining({ owner: 'o', repo: 'r', head: 'o:release/next', state: 'open', per_page: 1 }),
       );
@@ -156,24 +167,122 @@ describe('GitHubForge', () => {
     });
   });
 
+  describe('getAuthoredBody', () => {
+    it('should read the body with its author and editors, typing bots by GraphQL typename', async () => {
+      const { octokit, fns } = makeOctokit();
+      const bot = { login: 'github-actions', __typename: 'Bot' };
+      const rando = { login: 'rando', __typename: 'User' };
+      fns.graphql.mockResolvedValue({
+        node: {
+          body: 'b',
+          lastEditedAt: '2026-01-01T00:00:00Z',
+          author: bot,
+          editor: bot,
+          userContentEdits: { nodes: [bot, rando, null, bot].map((editor) => ({ editor })) },
+        },
+      });
+
+      expect(await new GitHubForge(octokit, 'o', 'r').getAuthoredBody('PR_n')).toEqual({
+        body: 'b',
+        lastEditedAt: '2026-01-01T00:00:00Z',
+        author: { login: 'github-actions', type: 'Bot' },
+        editor: { login: 'github-actions', type: 'Bot' },
+        editors: [
+          { login: 'github-actions', type: 'Bot' },
+          { login: 'rando', type: 'User' },
+          undefined,
+          { login: 'github-actions', type: 'Bot' },
+        ],
+      });
+      expect(fns.graphql).toHaveBeenCalledWith(expect.stringContaining('... on Comment'), { id: 'PR_n' });
+    });
+
+    it('should leave the editor unset for a body never edited', async () => {
+      const { octokit, fns } = makeOctokit();
+      fns.graphql.mockResolvedValue({
+        node: {
+          body: 'b',
+          lastEditedAt: null,
+          author: { login: 'a', __typename: 'User' },
+          editor: null,
+          userContentEdits: { nodes: [] },
+        },
+      });
+
+      const authored = await new GitHubForge(octokit, 'o', 'r').getAuthoredBody('PR_n');
+
+      expect(authored.editor).toBeUndefined();
+      expect(authored.lastEditedAt).toBeUndefined();
+      expect(authored.editors).toEqual([]);
+    });
+
+    it('should throw when the node has no body', async () => {
+      const { octokit, fns } = makeOctokit();
+      fns.graphql.mockResolvedValue({ node: null });
+
+      await expect(new GitHubForge(octokit, 'o', 'r').getAuthoredBody('X')).rejects.toThrow('X');
+    });
+  });
+
+  describe('listLabelEvents', () => {
+    it('should keep only label events, in order, across pages', async () => {
+      const { octokit, fns } = makeOctokit();
+      fns.iterator.mockReturnValue(
+        pages(
+          [
+            { event: 'labeled', label: { name: 'bump:major' }, actor: { login: 'rando', type: 'User' } },
+            { event: 'renamed', actor: { login: 'rando', type: 'User' } },
+          ],
+          [{ event: 'unlabeled', label: { name: 'bump:major' }, actor: { login: 'github-actions[bot]', type: 'Bot' } }],
+        ),
+      );
+
+      expect(await new GitHubForge(octokit, 'o', 'r').listLabelEvents(7)).toEqual([
+        { action: 'labeled', label: 'bump:major', actor: { login: 'rando', type: 'User' } },
+        { action: 'unlabeled', label: 'bump:major', actor: { login: 'github-actions[bot]', type: 'Bot' } },
+      ]);
+      expect(fns.iterator).toHaveBeenCalledWith(
+        { __ref: 'listEvents' },
+        expect.objectContaining({ owner: 'o', repo: 'r', issue_number: 7 }),
+      );
+    });
+  });
+
   describe('marker comments', () => {
+    const bot = { login: 'github-actions[bot]', type: 'Bot' };
+
     it('should return the first comment whose body starts with the marker', async () => {
       const { octokit, fns } = makeOctokit();
       fns.iterator.mockReturnValue(
         pages([
           { id: 1, body: 'nope' },
-          { id: 2, body: 'MARK hello' },
+          { id: 2, node_id: 'IC_2', body: 'MARK hello' },
         ]),
       );
-      expect(await new GitHubForge(octokit, 'o', 'r').findComment(9, 'MARK')).toEqual({ id: 2, body: 'MARK hello' });
+      expect(await new GitHubForge(octokit, 'o', 'r').findComment(9, 'MARK')).toEqual({
+        id: 2,
+        nodeId: 'IC_2',
+        body: 'MARK hello',
+      });
     });
 
     it('should update the existing marker comment on upsert (never stack a second)', async () => {
       const { octokit, fns } = makeOctokit();
-      fns.iterator.mockReturnValue(pages([{ id: 2, body: 'MARK old' }]));
-      await new GitHubForge(octokit, 'o', 'r').upsertMarkerComment(9, 'MARK', 'MARK new');
+      fns.iterator.mockReturnValue(pages([{ id: 2, body: 'MARK old', user: bot }]));
+      fns.updateComment.mockResolvedValue({ data: { id: 2, body: 'MARK new', user: bot } });
+      const written = await new GitHubForge(octokit, 'o', 'r').upsertMarkerComment(9, 'MARK', 'MARK new');
       expect(fns.updateComment).toHaveBeenCalledWith({ owner: 'o', repo: 'r', comment_id: 2, body: 'MARK new' });
       expect(fns.createComment).not.toHaveBeenCalled();
+      expect(written).toEqual({ id: 2, body: 'MARK new', user: bot });
+    });
+
+    it('should not adopt a marker comment with no recorded author on upsert', async () => {
+      const { octokit, fns } = makeOctokit();
+      fns.iterator.mockReturnValue(pages([{ id: 2, body: 'MARK old', user: null }]));
+      fns.createComment.mockResolvedValue({ data: { id: 3, body: 'MARK new', user: null } });
+      const written = await new GitHubForge(octokit, 'o', 'r').upsertMarkerComment(9, 'MARK', 'MARK new');
+      expect(fns.updateComment).not.toHaveBeenCalled();
+      expect(written).toEqual({ id: 3, body: 'MARK new', user: undefined });
     });
 
     it('should create a new comment on upsert when none matches the marker', async () => {
@@ -189,24 +298,36 @@ describe('GitHubForge', () => {
     it('should map body/title/labels and detect a pull request', async () => {
       const { octokit, fns } = makeOctokit();
       fns.issuesGet.mockResolvedValue({
-        data: { body: 'b', title: 't', labels: ['x', { name: 'y' }], pull_request: {} },
+        data: {
+          body: 'b',
+          title: 't',
+          labels: ['x', { name: 'y' }],
+          pull_request: {},
+          state: 'closed',
+          user: { login: 'github-actions[bot]', type: 'Bot', id: 1 },
+          author_association: 'CONTRIBUTOR',
+        },
       });
       expect(await new GitHubForge(octokit, 'o', 'r').getIssue(3)).toEqual({
         body: 'b',
         title: 't',
         labels: ['x', 'y'],
         isPullRequest: true,
+        state: 'closed',
+        author: { login: 'github-actions[bot]', type: 'Bot' },
+        authorAssociation: 'CONTRIBUTOR',
       });
     });
 
     it('should default a null body to empty and report a plain issue as not a PR', async () => {
       const { octokit, fns } = makeOctokit();
-      fns.issuesGet.mockResolvedValue({ data: { body: null, title: 't', labels: [] } });
+      fns.issuesGet.mockResolvedValue({ data: { body: null, title: 't', labels: [], state: 'open' } });
       expect(await new GitHubForge(octokit, 'o', 'r').getIssue(3)).toEqual({
         body: '',
         title: 't',
         labels: [],
         isPullRequest: false,
+        state: 'open',
       });
     });
   });
@@ -232,10 +353,16 @@ describe('GitHubForge', () => {
       });
     });
 
-    it('should merge via the requested method', async () => {
+    it('should merge via the requested method, pinned to the given head', async () => {
       const { octokit, fns } = makeOctokit();
-      await new GitHubForge(octokit, 'o', 'r').mergePullRequest(7, 'squash');
-      expect(fns.pullsMerge).toHaveBeenCalledWith({ owner: 'o', repo: 'r', pull_number: 7, merge_method: 'squash' });
+      await new GitHubForge(octokit, 'o', 'r').mergePullRequest(7, 'squash', 'abc');
+      expect(fns.pullsMerge).toHaveBeenCalledWith({
+        owner: 'o',
+        repo: 'r',
+        pull_number: 7,
+        merge_method: 'squash',
+        sha: 'abc',
+      });
     });
   });
 
@@ -270,15 +397,22 @@ describe('GitHubForge', () => {
       });
     });
 
-    it('should find the first open issue by label across pages, skipping PRs', async () => {
+    it('should list open issues by label across pages, skipping PRs', async () => {
       const { octokit, fns } = makeOctokit();
-      // listForRepo returns issues AND PRs; a PR carries a `pull_request` field and must be skipped.
-      // A first page full of label-carrying PRs must not hide the issue on a later page.
       fns.iterator.mockReturnValue(
-        pages([{ number: 5, html_url: 'pr-url', pull_request: {} }], [{ number: 8, html_url: 'issue-url' }]),
+        pages(
+          [
+            { number: 9, html_url: 'newest-url' },
+            { number: 5, html_url: 'pr-url', pull_request: {} },
+          ],
+          [{ number: 8, html_url: 'issue-url' }],
+        ),
       );
-      const ref = await new GitHubForge(octokit, 'o', 'r').findOpenIssueByLabel('release:draft');
-      expect(ref).toEqual({ number: 8, url: 'issue-url' });
+      const refs = await new GitHubForge(octokit, 'o', 'r').listOpenIssuesByLabel('release:draft');
+      expect(refs).toEqual([
+        { number: 9, url: 'newest-url' },
+        { number: 8, url: 'issue-url' },
+      ]);
       expect(fns.iterator).toHaveBeenCalledWith(fns.issuesListForRepo, {
         owner: 'o',
         repo: 'r',
@@ -288,10 +422,10 @@ describe('GitHubForge', () => {
       });
     });
 
-    it('should return null when no open issue carries the label', async () => {
+    it('should return no issues when none carries the label', async () => {
       const { octokit, fns } = makeOctokit();
       fns.iterator.mockReturnValue(pages([{ number: 5, html_url: 'pr-url', pull_request: {} }]));
-      expect(await new GitHubForge(octokit, 'o', 'r').findOpenIssueByLabel('release:draft')).toBeNull();
+      expect(await new GitHubForge(octokit, 'o', 'r').listOpenIssuesByLabel('release:draft')).toEqual([]);
     });
   });
 
@@ -355,10 +489,51 @@ describe('GitHubForge', () => {
       );
     });
 
-    it('should map a pull request to {body,labels}', async () => {
+    it('should list open PRs into the base branch only', async () => {
       const { octokit, fns } = makeOctokit();
-      fns.pullsGet.mockResolvedValue({ data: { body: 'b', labels: [{ name: 'x' }] } });
-      expect(await new GitHubForge(octokit, 'o', 'r').getPullRequest(4)).toEqual({ body: 'b', labels: ['x'] });
+      fns.pullsList.mockResolvedValue({ data: [{ number: 9, head: { ref: 'feat/x' }, base: { ref: 'main' } }] });
+      expect(await new GitHubForge(octokit, 'o', 'r').listOpenPullRequests('main', 52)).toEqual([
+        { number: 9, headRef: 'feat/x', baseRef: 'main' },
+      ]);
+      expect(fns.pullsList).toHaveBeenCalledTimes(1);
+      expect(fns.pullsList).toHaveBeenCalledWith(
+        expect.objectContaining({ state: 'open', base: 'main', per_page: 52, page: 1 }),
+      );
+    });
+
+    it('should page open PRs until it has `limit` of them', async () => {
+      const { octokit, fns } = makeOctokit();
+      const page = (start: number) =>
+        Array.from({ length: 100 }, (_, i) => ({ number: start + i, head: { ref: 'h' }, base: { ref: 'main' } }));
+      fns.pullsList.mockResolvedValueOnce({ data: page(1) }).mockResolvedValueOnce({ data: page(101) });
+      const prs = await new GitHubForge(octokit, 'o', 'r').listOpenPullRequests('main', 150);
+      expect(prs.map((pr) => pr.number)).toEqual(Array.from({ length: 150 }, (_, i) => i + 1));
+      expect(fns.pullsList).toHaveBeenCalledTimes(2);
+    });
+
+    it('should map a pull request to {body,labels,headSha,headRef,baseRef,merged,mergeCommitSha,mergedBy}', async () => {
+      const { octokit, fns } = makeOctokit();
+      fns.pullsGet.mockResolvedValue({
+        data: {
+          body: 'b',
+          labels: [{ name: 'x' }],
+          head: { sha: 'abc', ref: 'release/next' },
+          base: { ref: 'main' },
+          merged: true,
+          merge_commit_sha: 'def',
+          merged_by: { login: 'maintainer', type: 'User', id: 1 },
+        },
+      });
+      expect(await new GitHubForge(octokit, 'o', 'r').getPullRequest(4)).toEqual({
+        body: 'b',
+        labels: ['x'],
+        headSha: 'abc',
+        headRef: 'release/next',
+        baseRef: 'main',
+        merged: true,
+        mergeCommitSha: 'def',
+        mergedBy: { login: 'maintainer', type: 'User' },
+      });
     });
 
     it('should update a pull request with the given changes', async () => {
@@ -384,6 +559,17 @@ describe('GitHubForge', () => {
 
       fns.iterator.mockReturnValue(pages([{ name: 'a' }, { name: 'b' }]));
       expect(await forge.listLabelNames()).toEqual(['a', 'b']);
+    });
+
+    it('should list label names from every page', async () => {
+      const { octokit, fns } = makeOctokit();
+      fns.iterator.mockReturnValue(pages([{ name: 'a' }, { name: 'b' }], [{ name: 'c' }]));
+
+      expect(await new GitHubForge(octokit, 'o', 'r').listLabelNames()).toEqual(['a', 'b', 'c']);
+      expect(fns.iterator).toHaveBeenCalledWith(
+        { __ref: 'listLabelsForRepo' },
+        { owner: 'o', repo: 'r', per_page: 100 },
+      );
     });
 
     it('should set a commit status', async () => {

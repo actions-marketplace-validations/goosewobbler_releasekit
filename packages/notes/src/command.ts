@@ -1,6 +1,13 @@
 import * as fs from 'node:fs';
 import * as readline from 'node:readline';
-import { LLMConfigSchema, loadConfig, saveAuth } from '@releasekit/config';
+import {
+  configuredGitHubRelease,
+  copyUnsetEnv,
+  LLMConfigSchema,
+  loadConfig,
+  runsLlmTasks,
+  saveAuth,
+} from '@releasekit/config';
 import { EXIT_CODES, error, info, setLogLevel, setQuietMode, success, warn } from '@releasekit/core';
 import { Command } from 'commander';
 import { runPipeline } from './core/pipeline.js';
@@ -9,7 +16,7 @@ import { parseVersionOutput } from './input/version-output.js';
 
 export function createNotesCommand(): Command {
   const cmd = new Command('notes').description(
-    'Generate changelogs with LLM-powered enhancement and flexible templating',
+    'Generate changelogs and release notes, with LLM-enhanced release notes and flexible templating',
   );
 
   cmd
@@ -31,21 +38,23 @@ export function createNotesCommand(): Command {
     .option('--no-llm', 'Disable LLM processing')
     .option('--target <package>', 'Filter to a specific package name')
     .option('--config <path>', 'Config file path')
-    .option('--regenerate', 'Regenerate entire changelog instead of prepending new entries')
     .option('--dry-run', 'Preview without writing')
     .option('-v, --verbose', 'Increase verbosity', increaseVerbosity, 0)
     .option('-q, --quiet', 'Suppress non-error output')
     .action(async (options) => {
       setVerbosity(options.verbose);
-      if (options.quiet) setQuietMode(true);
+      if (options.quiet) {
+        setQuietMode(true);
+      }
 
       try {
         const loadedConfig = loadConfig({ cwd: process.cwd(), configPath: options.config });
         const config: import('./core/types.js').Config = loadedConfig?.notes ?? {};
-        // Inherit top-level monorepo path config so rootPath/packagesPath overrides work
-        // without requiring a (now-removed) duplicate notes.monorepo key.
         if (loadedConfig?.monorepo && !config.monorepo) {
           config.monorepo = loadedConfig.monorepo;
+        }
+        if (loadedConfig) {
+          config.githubRelease = configuredGitHubRelease(loadedConfig);
         }
 
         if (options.changelog === false) {
@@ -93,10 +102,6 @@ export function createNotesCommand(): Command {
           };
         }
 
-        if (options.regenerate) {
-          config.updateStrategy = 'regenerate';
-        }
-
         if (options.llm === false) {
           if (config.releaseNotes && typeof config.releaseNotes !== 'boolean' && config.releaseNotes.llm) {
             info('LLM processing disabled via --no-llm flag');
@@ -113,9 +118,15 @@ export function createNotesCommand(): Command {
               model: existingLlm?.model,
               ...(existingLlm ?? {}),
             };
-            if (options.llmProvider) llm.provider = options.llmProvider;
-            if (options.llmModel) llm.model = options.llmModel;
-            if (options.llmBaseUrl) llm.baseURL = options.llmBaseUrl;
+            if (options.llmProvider) {
+              llm.provider = options.llmProvider;
+            }
+            if (options.llmModel) {
+              llm.model = options.llmModel;
+            }
+            if (options.llmBaseUrl) {
+              llm.baseURL = options.llmBaseUrl;
+            }
             if (options.llmTasks) {
               const taskNames = (options.llmTasks as string).split(',').map((t: string) => t.trim());
               llm.tasks = {
@@ -126,21 +137,21 @@ export function createNotesCommand(): Command {
               };
             }
 
-            // Validate the CLI-assembled LLM config the same way loadConfig validates a config file,
-            // so a bad --llm-provider or a missing --llm-model fails loud here (non-zero exit via
-            // handleError) instead of reaching createProvider and being swallowed by the pipeline's
-            // soft-fail as a silent degradation to non-LLM notes.
+            // Validate so a bad --llm-provider or --llm-base-url fails loud here instead of being
+            // swallowed by the pipeline's soft-fail as a silent degradation to non-LLM notes.
             let validatedLlm: import('./core/types.js').LLMConfig;
             try {
               validatedLlm = LLMConfigSchema.parse(llm) as import('./core/types.js').LLMConfig;
             } catch (err) {
-              // Surface the Zod issue messages, which name the actual failing field (provider enum,
-              // empty/missing model, or missing baseURL for openai-compatible) — a static message
-              // would misattribute e.g. a missing --llm-base-url to the model.
+              // Zod issue messages name the actual failing field - a static message would misattribute
+              // e.g. a missing --llm-base-url to the model.
               const issues = (err as { issues?: Array<{ message: string }> }).issues;
               const detail =
                 issues?.map((i) => i.message).join('; ') ?? (err instanceof Error ? err.message : String(err));
               throw new Error(`Invalid LLM configuration from --llm-* flags: ${detail}`);
+            }
+            if (existingLlm) {
+              copyUnsetEnv(existingLlm, validatedLlm);
             }
             config.releaseNotes = {
               ...existingRn,
@@ -159,6 +170,18 @@ export function createNotesCommand(): Command {
               info(`LLM tasks: ${taskList}`);
             }
           }
+        }
+
+        const releaseNotes = config.releaseNotes;
+        if (releaseNotes && runsLlmTasks(releaseNotes.llm) && !releaseNotes.file?.dir) {
+          const message =
+            'Skipping the LLM: its tasks shape release notes, and this run writes none. Pass --release-notes-dir or set notes.releaseNotes.file.dir to write them.';
+          if (options.llmProvider || options.llmModel || options.llmBaseUrl || options.llmTasks) {
+            warn(message);
+          } else {
+            info(message);
+          }
+          config.releaseNotes = { ...releaseNotes, llm: undefined };
         }
 
         let inputJson: string;
@@ -183,8 +206,6 @@ export function createNotesCommand(): Command {
 
         if (options.monorepo) {
           const monoMode = options.monorepo as 'root' | 'packages' | 'both';
-          // Wire --monorepo through to the changelog's location mode. Release notes use a per-version
-          // directory rather than location modes, so they're unaffected.
           if (config.changelog !== false && !options.changelogMode) {
             config.changelog = { ...(config.changelog ?? {}), mode: monoMode };
           }

@@ -1,25 +1,27 @@
 import type { GitConfig, PublishGitConfig } from './schema.js';
 
 export function mergeGitConfig(topLevel?: GitConfig, packageLevel?: PublishGitConfig): GitConfig | undefined {
-  if (!topLevel && !packageLevel) return undefined;
+  if (!topLevel && !packageLevel) {
+    return undefined;
+  }
 
   const base: GitConfig = topLevel ?? {
     remote: 'origin',
-    branch: 'main',
     pushMethod: 'auto',
   };
 
-  if (!packageLevel) return base;
+  if (!packageLevel) {
+    return base;
+  }
 
   return {
     remote: packageLevel.remote ?? base.remote,
     branch: packageLevel.branch ?? base.branch,
     pushMethod: packageLevel.pushMethod ?? base.pushMethod,
     httpsTokenEnv: packageLevel.httpsTokenEnv ?? base.httpsTokenEnv,
-    // Fall back to the top-level git.push when publish.git doesn't set it — otherwise a `publish.git`
-    // block (even one not mentioning push) would silently override a top-level `git.push: false`.
     push: packageLevel.push ?? base.push,
     skipHooks: packageLevel.skipHooks ?? base.skipHooks,
+    formatCommand: packageLevel.formatCommand ?? base.formatCommand,
   };
 }
 
@@ -27,9 +29,15 @@ export function deepMerge<T extends Record<string, unknown>>(
   target: T | undefined,
   source: Partial<T> | undefined,
 ): T | undefined {
-  if (!target && !source) return undefined;
-  if (!target) return source as T;
-  if (!source) return target;
+  if (!target && !source) {
+    return undefined;
+  }
+  if (!target) {
+    return source as T;
+  }
+  if (!source) {
+    return target;
+  }
 
   const result = { ...target };
 

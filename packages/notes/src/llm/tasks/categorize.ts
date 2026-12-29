@@ -11,6 +11,7 @@ import {
   checkCategoryNames,
   groupByCategory,
   INSTRUCTION_HIERARCHY,
+  orderByIndex,
   parseLLMResult,
   renderEntries,
   renderScopeInstruction,
@@ -24,7 +25,6 @@ export function buildSystemPrompt(categories: LLMCategory[] | undefined): string
     `Categories: Group into meaningful categories (e.g., "Core", "UI", "API", "Performance", "Bug Fixes", "Documentation").`,
   );
 
-  // Scope source: explicit category `scopes` arrays via getAllowedScopesFromCategories.
   const pairs =
     categories && categories.length > 0
       ? [...getAllowedScopesFromCategories(categories)].map(([name, scopes]) => ({ name, scopes }))
@@ -37,7 +37,8 @@ ${INSTRUCTION_HIERARCHY}
 
 ${categorySection}${scopeInstruction}
 
-Output a JSON object with an "entries" array. Each element (same order as input) must have:
+Output a JSON object with an "entries" array holding one element per input entry. Each element must have:
+- "index": the index of the input entry it describes
 - "category": category name from the list above
 - "scope": subcategory label or null`;
 }
@@ -50,42 +51,39 @@ export function createCategorizeValidator(
   entries: ChangelogEntry[],
   context: CategorizeContext,
 ): TaskValidator<CategorizedEntries[]> {
-  // Work with a copy that has scopes cleared (LLM assigns them fresh)
+  // The LLM assigns scopes fresh
   const cleanEntries = entries.map((e) => ({ ...e, scope: undefined }));
 
   return (result) => {
     const parsed = parseLLMResult(result);
-    if (!parsed.ok) return { valid: false, error: parsed.error };
+    if (!parsed.ok) {
+      return { valid: false, error: parsed.error };
+    }
 
     const zodResult = CategorizeOutputSchema.safeParse(parsed.data);
     if (!zodResult.success) {
       return { valid: false, error: `Schema error: ${zodResult.error.message}` };
     }
 
-    if (zodResult.data.entries.length !== entries.length) {
-      return {
-        valid: false,
-        error: `Expected ${entries.length} entries, got ${zodResult.data.entries.length}`,
-      };
+    const ordered = orderByIndex(zodResult.data.entries, entries.length);
+    if (!ordered.ok) {
+      return { valid: false, error: ordered.error };
     }
+    const llmEntries = ordered.entries;
 
-    // Validate category names when categories are configured
     const categoryError = checkCategoryNames(
-      zodResult.data.entries,
+      llmEntries,
       context.categories?.map((c) => c.name),
     );
-    if (categoryError) return { valid: false, error: categoryError };
+    if (categoryError) {
+      return { valid: false, error: categoryError };
+    }
 
-    // Apply scopes from LLM response
     const withScopes: ChangelogEntry[] = cleanEntries.map((entry, i) => {
-      const llmEntry = zodResult.data.entries[i];
-      const scope = llmEntry?.scope ?? undefined;
+      const scope = llmEntries[i]?.scope ?? undefined;
       return scope ? { ...entry, scope } : entry;
     });
 
-    // Validate scopes. The validator applies `invalidScopeAction` (default `remove`) and
-    // returns `valid: true` — scope mismatches don't trigger an LLM retry, since the configured
-    // action defines the resolution. Surface a warning so disallowed scopes stay visible.
     const scopeResult = validateEntryScopes(withScopes, context.scopes, context.categories, context.packageNames);
     if (scopeResult.errors.length > 0) {
       const offenders = [...new Set(scopeResult.errors.map((e) => e.providedScope))];
@@ -94,7 +92,7 @@ export function createCategorizeValidator(
       );
     }
 
-    return { valid: true, value: groupByCategory(zodResult.data.entries, scopeResult.entries) };
+    return { valid: true, value: groupByCategory(llmEntries, scopeResult.entries) };
   };
 }
 
@@ -125,11 +123,7 @@ export async function categorizeEntries(
   } catch (error) {
     if (error instanceof LLMError) {
       warn(`categorizeEntries failed after all attempts: ${error.message}. Returning entries under General.`);
-      // Triggered by structural validation failures the LLM couldn't recover from across the
-      // retry budget: malformed JSON, schema-incompatible output, wrong entry count, or
-      // categories outside the configured list. (Disallowed scopes don't reach here — the
-      // configured invalidScopeAction resolves them in-place.) Strip scopes since the LLM
-      // run never produced validated values.
+      // Strip scopes since the LLM run never produced validated values.
       return [{ category: 'General', entries: entries.map((e) => ({ ...e, scope: undefined })) }];
     }
     throw error;
