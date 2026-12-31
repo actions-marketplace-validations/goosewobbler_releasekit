@@ -65,7 +65,7 @@
     "ejs": "^7.0.2",
     "handlebars": "^4.7.10",
     "jsonc-parser": "catalog:",
-    "liquidjs": "^10.31.1",
+    "liquidjs": "^10.31.2",
     "minimatch": "catalog:",
     "openai": "^7.82.1",
     "semver": "catalog:",
